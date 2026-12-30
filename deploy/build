@@ -1,0 +1,45 @@
+#!/bin/sh
+# Build the reviewed source on the Sprite before introducing any secrets.
+set -eu
+umask 077
+cd -P "$(dirname "$0")/.."
+revision=${PWD##*/}
+test "${#revision}" = 40
+test ! -e .env && test ! -L .env || exit 1
+tools="$HOME/huisie/toolchain"
+mkdir -p "$tools"
+case $(uname -m) in
+    x86_64) arch=x64 ;;
+    aarch64) arch=arm64 ;;
+    *) echo "Use an x86_64 or arm64 Linux Sprite." >&2; exit 1 ;;
+esac
+node_dir=node-v24.24.0-linux-$arch
+if [ ! -x "$tools/$node_dir/bin/node" ] && [ "$(node -v 2>/dev/null || true)" != v24.24.0 ]; then
+    (
+        cd "$tools"
+        base=https://nodejs.org/dist/v24.24.0
+        curl -fsS --retry 2 "$base/SHASUMS256.txt" -o node-24.24.0.sha256
+        curl -fsS --retry 2 "$base/$node_dir.tar.xz" -o "$node_dir.tar.xz"
+        grep "  $node_dir.tar.xz$" node-24.24.0.sha256 | sha256sum -c -
+        tar -xJf "$node_dir.tar.xz"
+    )
+fi
+if [ -x "$tools/$node_dir/bin/node" ]; then
+    export PATH="$tools/$node_dir/bin:$PATH"
+fi
+if [ -d "$tools/rustup" ] || ! rustc --version | grep -q '^rustc 1\.101\.0 '; then
+    export RUSTUP_HOME="$tools/rustup" CARGO_HOME="$tools/cargo" RUSTUP_TOOLCHAIN=1.101.0
+    rustup toolchain install 1.101.0 --profile minimal --no-self-update -c rustfmt,clippy
+fi
+test "$(node -v)" = v24.24.0
+rustc --version | grep '^rustc 1\.101\.0 '
+node_bin=$(command -v node)
+sprite_bin=$(command -v sprite-env)
+test -x "$sprite_bin"
+printf '%s\n' "${node_bin%/*}:${sprite_bin%/*}:/usr/local/bin:/usr/bin:/bin" > .runtime-path
+npm ci --prefix pi --ignore-scripts --no-audit --no-fund
+test "$(./pi/node_modules/.bin/pi --version)" = 1.12.0
+export HUISIE_BUILD_ID="$revision"
+export CARGO_BUILD_BUILD_DIR="$tools/build-cache"
+cargo build --locked --release --jobs 3
+./target/release/huisie --version

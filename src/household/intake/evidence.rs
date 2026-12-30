@@ -1,0 +1,428 @@
+use super::{Field, Word, valid_time};
+use laravel::time::{ToSpan, civil::Date};
+
+fn cardinal(whole: &str) -> Option<i64> {
+    Some(if whole.bytes().all(|c| c.is_ascii_digit()) {
+        whole.parse::<i64>().ok()?
+    } else {
+        let numbers = [
+            "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety",
+            "nul een twee drie vier vijf zes zeven acht negen tien elf twaalf dertien veertien vijftien zestien zeventien achttien negentien twintig dertig veertig vijftig zestig zeventig tachtig negentig",
+            "nul een twee drie vier vyf ses sewe agt nege tien elf twaalf dertien veertien vyftien sestien sewentien agtien negentien twintig dertig veertig vyftig sestig sewentig tagtig negentig",
+        ];
+        let i = numbers
+            .iter()
+            .find_map(|words| words.split_whitespace().position(|word| word == whole))? as i64;
+        if i <= 20 { i } else { 20 + (i - 20) * 10 }
+    })
+}
+
+pub(super) fn amount(text: &str) -> Option<i64> {
+    let lower = text.trim().to_lowercase();
+    let value = lower
+        .trim_start_matches('€')
+        .trim_start()
+        .trim_end_matches("euros")
+        .trim_end_matches("euro")
+        .trim_end_matches("eur")
+        .trim();
+    let (whole, cents) = value.split_once(['.', ',']).unwrap_or((value, ""));
+    let whole = cardinal(whole)?;
+    let fraction = match cents.as_bytes() {
+        [] if !value.contains(['.', ',']) => 0,
+        [a @ b'0'..=b'9'] => i64::from(a - b'0') * 10,
+        [a @ b'0'..=b'9', b @ b'0'..=b'9'] => i64::from(a - b'0') * 10 + i64::from(b - b'0'),
+        _ => return None,
+    };
+    whole.checked_mul(100)?.checked_add(fraction).filter(|n| *n > 0)
+}
+
+pub(super) fn receipt_total(text: &str) -> Option<i64> {
+    let line = text.trim().to_ascii_lowercase();
+    let value = line
+        .strip_prefix("total ")
+        .or_else(|| line.strip_prefix("totaal "))
+        .unwrap_or(&line)
+        .trim_start();
+    amount(value.strip_prefix("eur ").unwrap_or(value))
+}
+
+fn money_marker(word: &str) -> bool {
+    word.contains('€') || currency(word)
+}
+
+fn has_spoken_cents(text: &str) -> bool {
+    let words = text.split_whitespace();
+    words
+        .clone()
+        .zip(words.skip(1))
+        .any(|(number, unit)| match token(unit).to_lowercase().as_str() {
+            "cent" | "cents" => true,
+            "sent" => cardinal(&token(number).to_lowercase()).is_some(),
+            _ => false,
+        })
+}
+
+// A mixed request can have money on only one side of the conjunction.
+// For a single request, keep noun lists together unless a second euro marker arrives.
+fn joined_clauses(text: &str, single_request: bool) -> Vec<&str> {
+    let mut clauses = vec![];
+    let mut start = 0;
+    let mut offset = 0;
+    let mut join = None;
+    let mut has_money = false;
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim();
+        let conjunction = matches!(word.to_lowercase().as_str(), "and" | "en" | "then" | "dan" | "daarna");
+        let money = money_marker(word);
+        if (money || (conjunction && !single_request))
+            && let Some((end, next)) = join.take()
+            && !has_spoken_cents(&text[next..offset])
+        {
+            clauses.push(&text[start..end]);
+            start = next;
+        }
+        if conjunction && (has_money || !single_request) {
+            join = Some((offset, offset + part.len()));
+        }
+        has_money |= money;
+        offset += part.len();
+    }
+    if !single_request
+        && let Some((end, next)) = join
+        && !has_spoken_cents(&text[next..])
+    {
+        clauses.push(&text[start..end]);
+        start = next;
+    }
+    clauses.push(&text[start..]);
+    clauses
+}
+
+pub(super) fn money_context<'a>(
+    text: &'a str,
+    words: Option<&'a [Word]>,
+    topic: Option<&str>,
+    single_request: bool,
+) -> (&'a str, Option<&'a [Word]>) {
+    let mut clauses: Vec<_> = text
+        .split(". ")
+        .flat_map(|s| s.split(", "))
+        .flat_map(|s| s.split(['?', '!', ';', '\n']))
+        .flat_map(|s| joined_clauses(s, single_request))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    // A standalone address before a comma cannot establish a second request.
+    if !single_request
+        && let [lead, _] = clauses.as_slice()
+        && !lead.contains(char::is_whitespace)
+        && !money_marker(lead)
+    {
+        return ("", words);
+    }
+    if let [clause] = clauses.as_slice() {
+        return (if single_request { clause } else { "" }, words);
+    }
+    let topic = topic.unwrap_or_default().to_lowercase();
+    let names_topic = |s: &&str| {
+        let clause = s.to_lowercase();
+        if topic == "groceries" {
+            ["groceries", "boodschappen", "kruideniersware", "inkopies"]
+                .iter()
+                .any(|name| locate(&clause, name).is_some())
+        } else {
+            locate(&clause, &topic).is_some()
+        }
+    };
+    // A sibling reminder or note can also contain an amount.
+    if single_request && !clauses.iter().any(names_topic) {
+        clauses.retain(|s| s.split_whitespace().any(money_marker));
+    } else {
+        clauses.retain(names_topic);
+    }
+    let [clause] = clauses.as_slice() else {
+        return ("", words);
+    };
+    let selected = words.map(|all| {
+        let count = clause.split_whitespace().count();
+        locate(text, clause)
+            .and_then(|start| all.get(start..start + count))
+            .unwrap_or_default()
+    });
+    (clause, selected)
+}
+
+pub(super) fn options(text: &str) -> Option<Vec<i64>> {
+    // A clipped whole-euro reading cannot represent the unsupported cents phrase.
+    if has_spoken_cents(text) {
+        return Some(vec![]);
+    }
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    let mut markers = tokens.iter().enumerate().filter(|(_, word)| money_marker(word));
+    let mut pairs = tokens.windows(3).enumerate().filter_map(|(index, words)| {
+        if !matches!(words[1].to_lowercase().as_str(), "or" | "of") {
+            return None;
+        }
+        if !tokens.get(index + 3).is_some_and(|s| currency(s))
+            && !words[0].starts_with('€')
+            && !words[2].starts_with('€')
+        {
+            return None;
+        }
+        let first = amount(words[0])?;
+        let second = amount(words[2].trim_end_matches(['?', '.', ',']))?;
+        (first != second).then_some((index, vec![first, second]))
+    });
+    let Some((start, pair)) = pairs.next() else {
+        return markers.nth(1).is_some().then(Vec::new);
+    };
+    let isolated = markers.all(|(i, word)| (start..start + 3).contains(&i) || (i == start + 3 && currency(word)));
+    Some(if isolated && pairs.next().is_none() {
+        pair
+    } else {
+        vec![]
+    })
+}
+
+fn token(s: &str) -> &str {
+    s.trim_matches(['.', ',', '?', '!', '(', ')', '"'])
+}
+
+fn currency(s: &str) -> bool {
+    matches!(token(s).to_lowercase().as_str(), "eur" | "euro" | "euros")
+}
+
+pub(super) fn locate(text: &str, span: &str) -> Option<usize> {
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    let target: Vec<_> = span.split_whitespace().collect();
+    if target.is_empty() {
+        return None;
+    }
+    let mut matches = tokens
+        .windows(target.len())
+        .enumerate()
+        .filter(|(_, part)| part.iter().zip(&target).all(|(a, b)| token(a) == token(b)));
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+fn time_marker(word: &str, field: Field) -> bool {
+    let word = token(word).to_lowercase();
+    match field {
+        Field::Time => matches!(word.as_str(), "at" | "from" | "om" | "vanaf" | "naar" | "na"),
+        Field::EndTime => matches!(word.as_str(), "until" | "till" | "to" | "tot"),
+        _ => false,
+    }
+}
+
+pub(super) fn clear_span(text: &str, words: &[Word], span: &str, field: Field) -> bool {
+    let Some(index) = locate(text, span) else {
+        return false;
+    };
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    if tokens.len() != words.len() {
+        return false;
+    }
+    let mut end = index + span.split_whitespace().count();
+    if field == Field::Amount && tokens.get(end).is_some_and(|s| currency(s)) {
+        end += 1;
+    }
+    // The model can quote either "until nine" or "nine". Verify confidence on both words.
+    let first = index + usize::from(time_marker(tokens[index], field));
+    if first >= end || !complete(field, &tokens, first, end) {
+        return false;
+    }
+    let mut start = index;
+    if matches!(field, Field::Time | Field::EndTime)
+        && end == index + 1
+        && cardinal(&token(span).to_lowercase()).is_some()
+    {
+        let Some(marker) = index.checked_sub(1) else {
+            return false;
+        };
+        if !time_marker(tokens[marker], field) {
+            return false;
+        }
+        start = marker;
+    }
+    let selected = &words[start..end];
+    selected.iter().zip(&tokens[start..end]).all(|(word, part)| {
+        token(&word.word) == token(part)
+            && !token(part).is_empty()
+            && matches!((word.start, word.end), (Some(start), Some(end)) if start >= 0.0 && end > start)
+            && word.confidence.is_some_and(|score| (0.85..=1.0).contains(&score))
+    }) && selected.windows(2).all(|pair| pair[0].end <= pair[1].start)
+}
+
+// A matching substring may leave out the least certain part of a number or time.
+fn complete(field: Field, words: &[&str], start: usize, end: usize) -> bool {
+    let at = |i: usize| words.get(i).map(|w| token(w).to_lowercase()).unwrap_or_default();
+    let before = at(start.wrapping_sub(1));
+    let after = at(end);
+    let numeric = |s: &str| {
+        cardinal(s).is_some()
+            || matches!(
+                s,
+                "hundred"
+                    | "honderd"
+                    | "thousand"
+                    | "duisend"
+                    | "duizend"
+                    | "point"
+                    | "comma"
+                    | "komma"
+                    | "cent"
+                    | "cents"
+                    | "sent"
+            )
+    };
+    match field {
+        Field::Amount => {
+            !numeric(&before)
+                && !numeric(&after)
+                && !(matches!(after.as_str(), "and" | "en") && numeric(&at(end + 1)))
+                && !(matches!(before.as_str(), "eur" | "euro" | "euros" | "and" | "en")
+                    && numeric(&at(start.wrapping_sub(2))))
+        }
+        Field::Time | Field::EndTime => {
+            !matches!(before.as_str(), "half" | "past" | "quarter" | "kwart" | "over" | "voor")
+                && !matches!(
+                    after.as_str(),
+                    "am" | "pm" | "’s" | "'s" | "vanaand" | "tonight" | "uur" | "morning" | "afternoon" | "evening"
+                )
+                && !(after == "in" && matches!(at(end + 1).as_str(), "the" | "de" | "die"))
+                && !numeric(&before)
+                && !numeric(&after)
+        }
+        Field::Date => {
+            !numeric(&after)
+                && !matches!(
+                    before.as_str(),
+                    "next" | "last" | "volgende" | "vorige" | "after" | "before" | "na" | "voor"
+                )
+        }
+        _ => true,
+    }
+}
+
+pub(super) fn spoken_time(phrase: &str, value: &str, source: &str, field: Field) -> bool {
+    let lower = token(phrase).to_lowercase().replace('’', "'");
+    let time = lower
+        .split_once(char::is_whitespace)
+        .filter(|(word, _)| time_marker(word, field))
+        .map_or(lower.as_str(), |(_, rest)| rest.trim_start());
+    if valid_time(time) {
+        return value == time;
+    }
+    let words: Vec<_> = time.split_whitespace().collect();
+    let (hour, minutes, qualifier) = match words.as_slice() {
+        ["half", "past", hour, rest @ ..] => (*hour, 30, rest),
+        ["half", hour, rest @ ..] => (*hour, -30, rest),
+        [hour, rest @ ..] => (*hour, 0, rest),
+        _ => return false,
+    };
+    let Some(hour) = cardinal(hour.trim_end_matches("-uur")).filter(|h| (1..=12).contains(h)) else {
+        return false;
+    };
+    let pm = match qualifier {
+        ["in", "de", "middag"]
+        | ["in", "the", "afternoon" | "evening"]
+        | ["'s", "avonds" | "middags"]
+        | ["pm" | "vanaand" | "tonight"] => true,
+        ["in", "de", "ochtend"] | ["in", "the", "morning"] | ["'s", "ochtends"] | ["am"] => false,
+        [] => source.split(['.', '?', '!']).any(|sentence| {
+            locate(sentence, phrase).is_some()
+                && sentence
+                    .split_whitespace()
+                    .any(|w| matches!(token(w).to_lowercase().as_str(), "dinner" | "ete" | "avondeten"))
+        }),
+        _ => return false,
+    };
+    let total = (hour * 60 + minutes).rem_euclid(720) + if pm { 720 } else { 0 };
+    value == format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+fn name_index(names: &[&str], name: &str) -> Option<i8> {
+    names
+        .iter()
+        .position(|set| set.split_whitespace().any(|item| item == name))
+        .map(|n| n as i8)
+}
+
+pub(super) fn spoken_date(phrase: &str, value: &str, today: Date) -> bool {
+    let phrase = token(phrase).to_lowercase();
+    if phrase == value {
+        return true;
+    }
+    let period = value.len() == 7;
+    let Ok(day) = (if period {
+        format!("{value}-01")
+    } else {
+        value.to_string()
+    })
+    .parse::<Date>() else {
+        return false;
+    };
+    if period && matches!(phrase.as_str(), "this month" | "deze maand" | "hierdie maand") {
+        return day.year() == today.year() && day.month() == today.month();
+    }
+    if !period
+        && matches!(
+            phrase.as_str(),
+            "the day after tomorrow" | "day after tomorrow" | "overmorgen" | "oormôre"
+        )
+    {
+        return today.checked_add(2.days()).ok() == Some(day);
+    }
+    let names = [
+        "monday maandag",
+        "tuesday dinsdag",
+        "wednesday woensdag",
+        "thursday donderdag",
+        "friday vrijdag vrydag",
+        "saturday zaterdag saterdag",
+        "sunday zondag sondag",
+    ];
+    let terms: Vec<_> = phrase.split_whitespace().collect();
+    let Some(first) = terms.first() else {
+        return false;
+    };
+    let weekday = name_index(&names, first);
+    if terms.len() == 1 && !period {
+        let days = match *first {
+            "today" | "tonight" | "vandaag" | "vandag" | "vanaand" | "vanavond" => Some(0),
+            "tomorrow" | "morgen" | "môre" => Some(1),
+            "yesterday" | "gisteren" | "gister" => Some(-1),
+            _ => weekday.map(|n| (n - today.weekday().to_monday_zero_offset()).rem_euclid(7)),
+        };
+        return days.is_some_and(|offset| today.checked_add(offset.days()).ok() == Some(day));
+    }
+    if weekday.is_some_and(|n| n != day.weekday().to_monday_zero_offset()) {
+        return false;
+    }
+    let terms = &terms[usize::from(weekday.is_some())..];
+    let (month, day_matches) = match terms {
+        [month] if period => (*month, true),
+        ["end", "of", month] | ["einde", "van", month] if !period => (*month, day == day.last_of_month()),
+        [number, month] if !period => (*month, cardinal(number) == Some(i64::from(day.day()))),
+        _ => return false,
+    };
+    let months = [
+        "january januari januarie",
+        "february februari februarie",
+        "march maart",
+        "april",
+        "may mei",
+        "june juni junie",
+        "july juli julie",
+        "august augustus",
+        "september",
+        "october oktober",
+        "november",
+        "december desember",
+    ];
+    day_matches
+        && name_index(&months, month) == Some(day.month() - 1)
+        && day.year() == today.year() + i16::from(day.month() < today.month())
+}

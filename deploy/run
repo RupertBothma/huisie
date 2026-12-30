@@ -1,0 +1,7 @@
+#!/bin/sh
+# All three roles resolve the same current release, private file and executable paths.
+set -eu
+umask 077
+cd -P "$(dirname "$0")/.."
+IFS= read -r runtime_path < .runtime-path
+exec /usr/bin/env -i HOME="$HOME" PATH="$runtime_path" APP_BASE_PATH="$PWD" ./target/release/huisie "$@"

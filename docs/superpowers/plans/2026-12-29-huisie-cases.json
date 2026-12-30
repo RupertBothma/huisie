@@ -1,0 +1,337 @@
+{
+  "format": 2,
+  "purpose": "Fictional inputs and independent expected results for the revised Huisie specification. All amounts are integer EUR cents. All local times use Europe/Amsterdam.",
+  "zone": "Europe/Amsterdam",
+  "currency": "EUR",
+  "actors": {
+    "chat": -1000000000001,
+    "a": 101,
+    "b": 202,
+    "stranger": 303,
+    "other_chat": -1000000000002,
+    "bot": 404
+  },
+  "clock": {
+    "wall_anchors": ["2026-12-29T12:00:00+01:00", "2027-01-19T12:00:00+01:00"],
+    "expected_period": "2027-01",
+    "expected_thursday": "2027-01-07T17:00:00+01:00"
+  },
+  "access": {
+    "verified_members": ["a", "b", "bot"],
+    "replacement_members": ["a", "stranger", "bot"],
+    "delayed_membership_message": true,
+    "lookup_failure": "unknown",
+    "blocked": { "photo_sends": 0, "reminder_sends": 0, "votes": 0 },
+    "resume_after_proofs": ["a", "b"]
+  },
+  "seed": {
+    "as_of": "2027-01-02T12:00:00+01:00",
+    "period": "2027-01",
+    "category": "groceries",
+    "limit": 45000,
+    "confirmed": [
+      { "ref": "opening", "date": "2027-01-01", "amount": 28540 }
+    ],
+    "unspent_reserved": 0,
+    "pending_receipts": 0,
+    "both_opted_in": true,
+    "goal_order": ["efteling", "cape_town", "emergency"],
+    "monthly_capacity": 30000,
+    "monthly_plan": [10000, 10000, 10000],
+    "protected": { "emergency": 10000 },
+    "efteling": { "deposited": 15000, "target": 45000 },
+    "demo_offer": { "kind": "hold", "purpose": "Friday’s dinner", "period": "2027-01", "category": "groceries", "cents": 4500, "origin": "suggested" },
+    "busy": [
+      ["2027-01-03T10:00:00+01:00", "2027-01-03T11:30:00+01:00"]
+    ]
+  },
+  "dinner": {
+    "note": {
+      "at": "2026-10-10T12:00:00+02:00",
+      "by": "a",
+      "input": "Huisie, onthou asseblief dat een groot suurdeegbrood genoeg was vir ses mense.",
+      "labels": ["bread", "sourdough", "suurdeegbrood", "brood", "zuurdesembrood", "hosting"],
+      "confirm": "Remember for both of us",
+      "loaves": 1,
+      "guests": 6,
+      "size": "large",
+      "kind": "sourdough"
+    },
+    "receipt": {
+      "by": "a",
+      "shop": "Albert Heijn",
+      "date": "2027-01-02",
+      "currency": "EUR",
+      "total": 3860,
+      "items": ["milk", "bread"],
+      "category": "groceries"
+    },
+    "ask": {
+      "by": "b",
+      "input": "Huisie, we’re having six people over on Friday. How much bread did we need last time, and what’s left for groceries this month?",
+      "actions": ["Open 10 October note", "Show purchases", "Propose €45", "Plan dinner"],
+      "required_tools": ["find_notes", "read_budget"],
+      "expected_source": { "by": "a", "on": "2026-10-10" },
+      "available": 12600,
+      "pending": 0
+    },
+    "event": {
+      "by": "b",
+      "input": "Huisie, put dinner with friends on the family calendar for Friday 8 January, half past six until nine at our place. Six people. Remind us on Thursday to shop.",
+      "start": "2027-01-08T18:30:00+01:00",
+      "end": "2027-01-08T21:00:00+01:00",
+      "place": "home",
+      "guests": 6,
+      "choose": "Event only",
+      "shopping_count": 0
+    },
+    "reminder": {
+      "purpose": "start the dough",
+      "recipients": ["a", "b"],
+      "fixed_at": "2027-01-07T17:00:00+01:00",
+      "deliveries": 1,
+      "claim": "I’ll take it",
+      "owner": "b"
+    },
+    "reserve": {
+      "amount": 4500,
+      "purpose": "Friday’s dinner",
+      "origin": "suggested",
+      "voters": ["a", "b"],
+      "after_first": 12600,
+      "after_both": 8100,
+      "unchanged_monthly_plan": [10000, 10000, 10000]
+    },
+    "why": {
+      "by": "b",
+      "input": "Why did we set aside €45?",
+      "answer": "You both approved €45 for Friday’s dinner. I suggested that amount.",
+      "required_decisions": 1
+    },
+    "correct_forget": {
+      "correct_to": 2,
+      "forget_by": "b",
+      "loaves_after_forget": null,
+      "note_hits": 0,
+      "note_only_suggestions": 0,
+      "events": 1,
+      "accepted_reminders": 1,
+      "decisions": 1,
+      "available": 8100
+    }
+  },
+  "confirmation_replay": {
+    "operation": "confirm_expense",
+    "draft_id": 7,
+    "version": 1,
+    "amount": 3860,
+    "updates": [501, 501, 502],
+    "after_restart": { "expenses": 1, "available": 12600, "reversals_allowed": 1 },
+    "after_undo": { "expenses": 0, "available": 16460 },
+    "separate_purchase": { "draft_id": 8, "amount": 3860, "expenses": 2, "available": 8740 }
+  },
+  "queued_answer": {
+    "start_after": "both_voted",
+    "after_correction": { "loaves": 2, "old_text_visible": false, "available": 8100 },
+    "after_forget": { "loaves": null, "ask_quantity": true, "note_buttons": 0, "purchases_open": true, "available": 8100 }
+  },
+  "calendar_refresh": {
+    "lead_minutes": 60,
+    "changed_at": "2027-01-08T15:50:00+01:00",
+    "new_start": "2027-01-08T17:00:00+01:00",
+    "new_end": "2027-01-08T19:30:00+01:00",
+    "checks": ["2027-01-08T16:00:00+01:00", "2027-01-08T17:30:00+01:00"],
+    "sends_per_check": [1, 0],
+    "cancelled_sends": 0,
+    "unverified_sends": 0
+  },
+  "agent_contract": {
+    "tools": ["find_notes", "find_slots", "propose", "read_budget", "read_goals", "simulate"],
+    "required_for_answer": ["find_notes", "read_budget"],
+    "required_for_hold_offer": ["simulate", "propose"],
+    "without_offer": {
+      "actions": ["Open 10 October note", "Show purchases", "Plan dinner"],
+      "available": 12600,
+      "hold_candidates": 0,
+      "votes": 0,
+      "financial_writes": 0
+    },
+    "example_calls": [
+      {
+        "name": "find_notes",
+        "params": {
+          "terms": ["bread"]
+        },
+        "reply": { "ref": "n1", "author": "a", "on": "2026-10-10", "quantity": 1, "unit": "large sourdough loaf", "serves": 6 }
+      },
+      {
+        "name": "read_budget",
+        "params": { "period": "2027-01", "category": "groceries" },
+        "reply": { "ref": "b1", "spent": 32400, "outstanding": 0, "limit": 45000, "available": 12600, "pending": 0 }
+      },
+      {
+        "name": "simulate",
+        "params": { "kind": "hold", "base": "b1", "cents": 4500 },
+        "reply": { "ref": "s1", "before": 12600, "after": 8100 }
+      },
+      {
+        "name": "propose",
+        "params": {
+          "kind": "hold",
+          "basis": ["s1"]
+        },
+        "reply": { "ref": "p1", "origin": "suggested", "cents": 4500 }
+      }
+    ],
+    "plan": {
+      "evidence": ["n1", "b1"],
+      "proposals": ["p1"],
+      "missing": []
+    },
+    "after_render": { "financial_writes": 0, "calendar_writes": 0, "votes": 0, "available": 12600 }
+  },
+  "ledger_columns": ["spent", "outstanding", "available", "pending"],
+  "ledger": {
+    "initial": [28540, 0, 16460, 0],
+    "receipt_pending": [28540, 0, 16460, 1],
+    "receipt_confirmed": [32400, 0, 12600, 0],
+    "receipt_replayed": [32400, 0, 12600, 0],
+    "undo_before_reserving": [28540, 0, 16460, 0],
+    "attach_to_manual": [32400, 0, 12600, 0],
+    "only_a_voted": [32400, 0, 12600, 0],
+    "both_voted": [32400, 4500, 8100, 0],
+    "link_2000": [34400, 2500, 8100, 0],
+    "undo_link_2000": [32400, 4500, 8100, 0],
+    "link_5000_instead": [37400, 0, 7600, 0],
+    "other_1000_before_b": [33400, 0, 11600, 0],
+    "two_fresh_votes": [33400, 4500, 7100, 0],
+    "other_13000_without_hold": [45400, 0, -400, 0]
+  },
+  "goals": {
+    "a": "Kom ons gaan in Maart Efteling toe. Can we have €450 saved by the end of February?",
+    "b": "Keep saving for Cape Town too. Leave the emergency fund alone. Can we talk Sunday at ten for twenty minutes?",
+    "follow_up": "Yes to Sunday. What if we wait until April?",
+    "meeting": {
+      "choice": "Add 11:30",
+      "start": "2027-01-03T11:30:00+01:00",
+      "end": "2027-01-03T11:50:00+01:00",
+      "calendar_writes": 1,
+      "plan_writes": 0
+    },
+    "march": {
+      "months": ["2027-01", "2027-02"],
+      "monthly": [15000, 5000, 10000],
+      "funded_by": "2027-02-28",
+      "projected": 45000,
+      "cape_town_gap": 10000,
+      "resume": "2027-03"
+    },
+    "april": {
+      "months": ["2027-01", "2027-02", "2027-03"],
+      "monthly": [10000, 10000, 10000],
+      "funded_by": "2027-03-31",
+      "projected": 45000,
+      "cape_town_gap": 0
+    },
+    "why": "Why did our Cape Town savings slow down?",
+    "actual_until_recorded": 15000,
+    "next_unallocated_if_funded": 10000
+  },
+  "speech_evidence": {
+    "weak_amount": {
+      "results": {
+        "channels": [{
+          "alternatives": [{
+            "transcript": "I spent fifty euros on groceries",
+            "confidence": 0.98,
+            "words": [
+              { "word": "I", "start": 0.0, "end": 0.1, "confidence": 0.99 },
+              { "word": "spent", "start": 0.1, "end": 0.4, "confidence": 0.99 },
+              { "word": "fifty", "start": 0.4, "end": 0.8, "confidence": 0.42 },
+              { "word": "euros", "start": 0.8, "end": 1.1, "confidence": 0.97 },
+              { "word": "on", "start": 1.1, "end": 1.2, "confidence": 0.98 },
+              { "word": "groceries", "start": 1.2, "end": 1.7, "confidence": 0.99 }
+            ]
+          }]
+        }]
+      }
+    },
+    "expect": { "clarify": "amount", "category": "groceries", "choices": [], "writes": 0 },
+    "explicit_options": { "text": "Was it fifteen or fifty euros for groceries?", "choices": [1500, 5000], "writes": 0 }
+  },
+  "voice_trials": [
+    {
+      "speaker": "a",
+      "lang": "af",
+      "script": "Huisie, onthou asseblief dat een groot suurdeegbrood genoeg was vir ses mense.",
+      "expect": { "loaves": 1, "guests": 6 }
+    },
+    {
+      "speaker": "b",
+      "lang": "en",
+      "script": "How much bread for six, and what is left for groceries in January?",
+      "expect": {
+        "parts": ["find_notes", "read_budget"]
+      }
+    },
+    {
+      "speaker": "a",
+      "lang": "af+en",
+      "script": "Kom ons gaan in Maart Efteling toe. Can we save €450 by the end of February?",
+      "expect": { "target": 45000, "by": "2027-02-28" }
+    },
+    {
+      "speaker": "b",
+      "lang": "nl",
+      "script": "Herinner ons vrijdag om half drie in de middag aan de boodschappen.",
+      "expect": { "local_time": "14:30" }
+    },
+    {
+      "speaker": "a",
+      "lang": "en",
+      "script": "I spent fifteen euros on groceries.",
+      "expect": { "amount": 1500 }
+    },
+    {
+      "speaker": "b",
+      "lang": "en",
+      "script": "I spent fifty euros on groceries.",
+      "expect": { "amount": 5000 }
+    },
+    {
+      "speaker": "a",
+      "lang": "en",
+      "noise": "mask the amount so fifteen and fifty are indistinguishable",
+      "script": "I spent fifteen euros on groceries.",
+      "expect": {
+        "clarify": "amount",
+        "choices_if_both_supported": [1500, 5000],
+        "writes": 0
+      }
+    },
+    {
+      "speaker": "b",
+      "lang": "nl+en",
+      "noise": "kitchen",
+      "script": "Vrijdag om half zeven ’s avonds, dinner for six until nine at home.",
+      "expect": { "start_local": "18:30", "end_local": "21:00", "guests": 6 }
+    },
+    {
+      "speaker": "a",
+      "lang": "af",
+      "noise": "kitchen",
+      "script": "Skuif die ete na sewe-uur vanaand.",
+      "expect": { "local_time": "19:00" }
+    },
+    {
+      "speaker": "b",
+      "lang": "en",
+      "script": "Remind us on Thursday to shop.",
+      "expect": {
+        "day": "2027-01-07",
+        "proposed_local_time": "17:00",
+        "recipients": ["a", "b"]
+      }
+    }
+  ]
+}

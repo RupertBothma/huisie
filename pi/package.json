@@ -1,0 +1,10 @@
+{
+    "name": "huisie-planner",
+    "private": true,
+    "dependencies": {
+        "@earendil-works/pi-coding-agent": "1.12.0"
+    },
+    "engines": {
+        "node": ">=22.19.0"
+    }
+}
