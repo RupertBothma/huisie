@@ -50,11 +50,11 @@ async fn note(first: Date, last: Option<Date>) -> String {
         return String::new();
     };
     let label = if last.is_none() {
-        "Next on Google Calendar"
+        "Google Calendar holiday"
     } else {
         "Google Calendar"
     };
-    format!("\n{label} · {name}, {} (all day, free).", date.strftime("%-d %b"))
+    format!("\n{label} · {name}, {} (all day).", date.strftime("%-d %b"))
 }
 
 fn events() -> Result<Vec<(i64, Value)>> {
@@ -71,7 +71,7 @@ fn events() -> Result<Vec<(i64, Value)>> {
     for (date, time, title) in [
         (friday, "19:00", "Family dinner"),
         (friday.checked_add(2.days())?, "11:00", "Sunday brunch"),
-        (trip.checked_add(2.days())?, "14:00", "Birthday picnic"),
+        (trip.checked_add(1.day())?, "14:00", "Birthday picnic"),
     ] {
         let start = instant(&date.to_string(), time).ok_or_else(unavailable)?;
         list.push((
@@ -95,7 +95,7 @@ pub(super) async fn next(now: i64) -> Result<(Value, String)> {
 
 pub(super) async fn check(windows: &[Window], start: Date, end: Date) -> Result<(Vec<Option<i64>>, String)> {
     let events = events()?.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
-    let conflicts = Google::conflicts(windows, Some(ZONE), events.clone())?;
+    let conflicts = Google::conflicts(windows, Some(ZONE), &events)?;
     let mut detail = String::new();
     if let Some(at) = conflicts[0] {
         let at = local(at)?;
@@ -104,7 +104,11 @@ pub(super) async fn check(windows: &[Window], start: Date, end: Date) -> Result<
             .find(|e| e["start"]["dateTime"] == at.timestamp().to_string())
             .and_then(|e| e["summary"].as_str())
         {
-            detail = format!(" {title} at {} (Amsterdam).", at.strftime("%H:%M"));
+            detail = format!(
+                " {title}, {}–{} (Amsterdam).",
+                at.strftime("%H:%M"),
+                local(at.timestamp().as_second() + 7200)?.strftime("%H:%M")
+            );
         }
     }
     detail.push_str(&note(start, Some(end)).await);

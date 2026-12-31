@@ -30,7 +30,7 @@ def environment(release, temp, url, client=None):
                   APP_KEY="base64:" + base64.b64encode(secrets.token_bytes(32)).decode(),
                   HOME="/home/sprite", PATH="/.sprite/bin:/usr/local/bin:/usr/bin:/bin", TMPDIR=str(temp),
                   HUISIE_PLAYGROUND="true", HUISIE_SPRITE="true", SPRITE_NAME="huisie-demo",
-                  HUISIE_NAME_A="Jules", HUISIE_NAME_B="Ari", HUISIE_FICTIONAL_DATABASE_URL=db,
+                  HUISIE_NAME_A="Pip", HUISIE_NAME_B="Mo", HUISIE_FICTIONAL_DATABASE_URL=db,
                   DB_CONNECTION="sqlite", DATABASE_URL=db, SESSION_DRIVER="memory", SESSION_LIFETIME="30",
                   SESSION_SECURE_COOKIE="true", SESSION_ENCRYPT="true", SESSION_EXPIRE_ON_CLOSE="true",
                   CACHE_STORE="memory", QUEUE_CONNECTION="sync", LOG_CHANNEL="stderr", LOG_LEVEL="warn",

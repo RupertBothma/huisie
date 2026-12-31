@@ -210,10 +210,10 @@ pub(super) fn comparison_text(trial: &forecast::Comparison, edit: &Edit) -> Stri
 }
 
 pub(super) fn overview(l: &ledger::Ledger, url: &str, names: &super::super::PartnerNames) -> Check<String> {
-    let mut lines = vec![format!(
-        "Huisie · {} & {}\n{url}\nOpen in Safari or Chrome to save to your home screen.",
-        names.a, names.b
-    )];
+    let mut lines = vec![format!("Huisie · {} & {}", names.a, names.b)];
+    if !crate::household::playground::enabled() {
+        lines.push(format!("{url}\nOpen in Safari or Chrome to save to your home screen."));
+    }
     let state = &l.state;
     if let Some(left) = state.available() {
         lines.push(format!("{} left this month for personal spending.", label(left)));

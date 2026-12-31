@@ -182,6 +182,7 @@ async fn chat_reprices_a_trip_and_checks_a_public_calendar(_app: Application) ->
         let day=send(&app,&guest,json!({"text":"/dates 2027-01-01"})).await;
         assert!(day["text"].as_str().unwrap().contains("Family dinner"),"{day}");
         assert!(day["text"].as_str().unwrap().contains("New Year's Day"),"{day}");
+        assert!(!day["text"].as_str().unwrap().contains("price"));
         let next=send(&app,&guest,json!({"text":"/next"})).await;
         assert!(next["text"].as_str().unwrap().contains("Family dinner"));
         let trip=|moment,question,amount|Participation{moment,source:0, request:Some(serde_json::from_value(

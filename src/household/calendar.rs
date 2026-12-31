@@ -148,7 +148,8 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
             end: instant(&last.to_string(), "00:00").ok_or_else(unavailable)?,
         });
     }
-    let (conflicts, detail) = if super::playground::enabled() {
+    let guest = super::playground::enabled();
+    let (conflicts, detail) = if guest {
         guest::check(&windows, start, end).await?
     } else {
         (Google::open().await?.travel(&windows).await?, String::new())
@@ -158,23 +159,41 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
     }
     let Some(first) = conflicts[0] else {
         return Ok(TravelCheck {
-            text: format!("No clash found on the family calendar, {from} to {to}.{detail}"),
+            text: if guest && start == end {
+                format!(
+                    "{} looks clear on the family calendar.{detail}",
+                    start.strftime("%A %-d %b")
+                )
+            } else {
+                format!("No clash found on the family calendar, {from} to {to}.{detail}")
+            },
             clash: None,
             alternative: None,
         });
     };
     let clash = local(first)?.date();
-    let mut text = format!("Busy on the family calendar on {clash}.{detail}");
+    let mut text = if guest {
+        format!("{} ·{detail}", clash.strftime("%A %-d %b"))
+    } else {
+        format!("Busy on the family calendar on {clash}.")
+    };
     let alternative = if let Some(i) = conflicts.iter().position(Option::is_none) {
         let offset = (i as i64 * 7).days();
         let range = (
             start.checked_add(offset)?.to_string(),
             end.checked_add(offset)?.to_string(),
         );
-        text.push_str(&format!(
-            " {} to {} looks clear. Check the price and payment terms for those dates.",
-            range.0, range.1
-        ));
+        if guest && start == end {
+            text.push_str(&format!(
+                "\n{} looks clear.",
+                start.checked_add(offset)?.strftime("%A %-d %b")
+            ));
+        } else {
+            text.push_str(&format!(
+                " {} to {} looks clear. Check the price and payment terms for those dates.",
+                range.0, range.1
+            ));
+        }
         Some(range)
     } else {
         text.push_str(" The next two weekly alternatives also clash.");
