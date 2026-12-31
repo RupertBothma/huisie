@@ -28,10 +28,11 @@ pub async fn show(session: Session) -> Result<Page> {
     for row in db::query!("SELECT body FROM guest_chat ORDER BY id").select().await? {
         messages.push(serde_json::from_str(&row.try_get::<String>("body")?)?);
     }
+    let workos = crate::household::access::demo_ready(settings).await;
     let room = json!({
         "expires": expires, "now": wall_now(), "names":view["names"], "slot":view["slot"],
         "available":view["available"], "cards":view["ledger"]["state"]["cards"],
-        "workos":settings.authkit.is_some(), "signedIn":session.has("demo_workos"),
+        "workos":workos, "signedIn":session.has("demo_workos"),
         "loginError":session.pull::<String>("login_error"), "voice":settings.deepgram.is_some()
     });
     Ok(inertia::render("Chat", props! { room, messages }).encrypt_history(true))

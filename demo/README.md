@@ -15,7 +15,15 @@ Open [the local demo](http://127.0.0.1:4173/). To publish a static copy, serve *
 
 The default build stays on the static walkthrough. For the Hack-mas site we set `VITE_HUISIE_LIVE_CHAT` to the public HTTPS origin of the dedicated demo Sprite at build time. The root then opens the [live agent](../src/http/handlers/chat.rs). Hash links such as `#chat` and `#watch` still open the replay and films. Only the public demo URL belongs in that variable. Never use a private household URL or credentials.
 
-## Where the numbers come from
+## Live chat for judges
+
+The [demo launcher](../deploy/playground.py) runs one web process on the dedicated demo Sprite. Keep the Telegram worker stopped. It starts with an empty SQLite template, separate temporary databases, in-memory sessions and the OpenAI and Deepgram connectors. Each visitor can send up to 30 turns. Reset, expiry after 30 minutes or a process restart retires that visitor’s chat and plan. Tabs in one browser profile share a session. Use a second browser profile to test isolation.
+
+The sample calendar is read-only. Availability combines fictional family events with the public Google Calendar feed for Dutch holidays. No household calendar, bot token or WorkOS API key belongs on this service.
+
+For optional sign-in, supply only the public WorkOS client ID to the launcher. Add the demo origin plus `/auth/workos/callback` to **Redirect URIs** and the origin plus `/` to **Sign-out URIs**. Preserve existing defaults. Chat checks whether AuthKit accepts the callback on page load and caches that result for two minutes. Guest access stays available. A verified WorkOS login starts a fresh demo and never binds the visitor to a private household. Reset does not delete their WorkOS account.
+
+## Where the replay numbers come from
 
 - [Two Telegram turns](../tests/home.rs) use a scripted model, calendar and Telegram client. The test captures only the two fictional captions and their PNG charts. The first message asks about a saved trip. The second partner changes the price.
 - [The walkthrough test](../tests/support/walkthrough.rs) starts the test application on 20 January 2027, loads the built-in fictional household and runs the normal purchase, priority, holiday and recovery calculations. It exports a fixed set of choices. The two May weeks have the same payment deadline. The July example allows two more paydays.

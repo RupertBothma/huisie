@@ -30,13 +30,8 @@ struct Identity {
     until: i64,
 }
 
-pub fn begin(session: &Session, enroll: bool, target: Option<String>) -> Result<String> {
-    let config = laravel::config();
-    let Some(kit) = &config.section::<Huisie>().authkit else {
-        laravel::abort!(503);
-    };
-    let request = kit
-        .client
+fn authorization(kit: &AuthKit, enroll: bool) -> Result<workos::AuthKitPkceAuthorizationUrl> {
+    kit.client
         .authkit()
         .pkce_authorization_url(AuthKitAuthorizationUrlParams {
             provider: Some("authkit".into()),
@@ -44,7 +39,43 @@ pub fn begin(session: &Session, enroll: bool, target: Option<String>) -> Result<
             screen_hint: Some(if enroll { "sign-up" } else { "sign-in" }.into()),
             ..Default::default()
         })
-        .map_err(|_| laravel::Error::msg("Cannot start WorkOS sign-in"))?;
+        .map_err(|_| laravel::Error::msg("Cannot start WorkOS sign-in"))
+}
+
+pub(crate) async fn demo_ready(settings: &Huisie) -> bool {
+    use laravel::{cache, http::client::reqwest::Url, time::ToSpan};
+    let Some(kit) = &settings.authkit else { return false };
+    // WorkOS also returns a 302 for a rejected callback. Only cache readiness, never an authorization URL.
+    cache::remember("public-demo-authkit", 2.minutes(), async || {
+        let probe = authorization(kit, false)?;
+        let Ok(response) = crate::config::services::private_client()
+            .get(&probe.url)
+            .timeout(2.seconds())
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(target) = response.header("location").and_then(|loc| Url::parse(loc).ok()) else {
+            return Ok(false);
+        };
+        Ok(response.status().as_u16() == 302
+            && target.scheme() == "https"
+            && target.host_str().is_some_and(|host| host.ends_with(".authkit.app"))
+            && target.path() == "/bootstrap"
+            && target
+                .query_pairs()
+                .any(|(key, value)| key == "redirect_uri" && value == format!("{}/auth/workos/callback", kit.origin)))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub fn begin(session: &Session, enroll: bool, target: Option<String>) -> Result<String> {
+    let config = laravel::config();
+    let Some(kit) = &config.section::<Huisie>().authkit else {
+        laravel::abort!(503);
+    };
+    let request = authorization(kit, enroll)?;
     let target = target
         .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .unwrap_or_default();

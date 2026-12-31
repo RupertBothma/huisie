@@ -33,6 +33,15 @@ pub mod logins {
     }
 
     pub async fn create(session: Session, Query(start): Query<Start>) -> laravel::Result<Redirect> {
+        let config = laravel::config();
+        let settings = config.section::<crate::config::services::Huisie>();
+        if settings.playground.is_some() && !access::demo_ready(settings).await {
+            session.flash(
+                "login_error",
+                "WorkOS sign-in is unavailable. You can still chat as a guest.",
+            );
+            return Ok(Redirect::to("/"));
+        }
         Ok(Redirect::to(access::begin(
             &session,
             start.enroll.unwrap_or_default(),

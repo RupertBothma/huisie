@@ -187,6 +187,10 @@ function Composer({
         setReading(true);
         try {
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (!entry.current) {
+                stream.getTracks().forEach((t) => t.stop());
+                return;
+            }
             const r = new MediaRecorder(stream);
             const chunks: Blob[] = [];
             r.ondataavailable = (e) => chunks.push(e.data);
@@ -478,7 +482,11 @@ export default function Chat({ room, messages }: { room: Room; messages: Turn[] 
                             className="login"
                             href="/auth/workos"
                             onClick={(e) => {
-                                if (turns.length && !confirm('Signing in starts a fresh demo session. Continue?'))
+                                if (
+                                    !confirm(
+                                        'Signing in starts a fresh demo. WorkOS keeps your account after the chat resets. Continue?',
+                                    )
+                                )
                                     e.preventDefault();
                             }}
                         >

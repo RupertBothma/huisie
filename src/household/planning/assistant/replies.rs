@@ -9,7 +9,7 @@ pub(super) fn menu() -> Answer {
         .and_then(|tg| tg.username.as_deref())
         .unwrap_or("Huisie");
     plain(if super::super::super::playground::enabled() {
-        "I can check a price, look at the calendar or help you plan a goal. What would you like to try?".to_owned()
+        "I can check a price, look up dates or help you plan a goal. The demo calendar is read-only. What would you like to try?".to_owned()
     } else {
         format!("What are we planning together?\n\nChat as usual. I’ll wait for a pause and help when I can check a price, a plan or the calendar. Either of you can follow up. For a direct answer, mention @{username} or use a button.\n\nBoth of you see replies. OpenAI can read group messages and photos. Deepgram transcribes voice notes. Confirm spending and funding on the board.")
     })

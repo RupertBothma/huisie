@@ -39,27 +39,22 @@ async fn holidays() -> Result<Vec<(Date, String)>> {
     .await
 }
 
-async fn note(first: Date, last: Option<Date>) -> String {
+async fn note(first: Date, last: Date) -> String {
     let Ok(dates) = holidays().await else {
         return "\nGoogle Calendar holidays unavailable. Checked sample events only.".to_owned();
     };
-    let Some((date, name)) = dates
-        .iter()
-        .find(|(date, _)| *date >= first && last.is_none_or(|end| *date <= end))
-    else {
-        return String::new();
-    };
-    let label = if last.is_none() {
-        "Google Calendar holiday"
-    } else {
-        "Google Calendar"
-    };
-    format!("\n{label} · {name}, {} (all day).", date.strftime("%-d %b"))
+    dates
+        .into_iter()
+        .filter(|(date, _)| *date >= first && *date <= last)
+        .map(|(date, name)| format!("\nGoogle Calendar · {name}, {} (all day).", date.strftime("%-d %b")))
+        .collect()
 }
 
 fn events() -> Result<Vec<(i64, Value)>> {
     let today = amsterdam_now()?.date();
-    let friday = today.checked_add((4 - today.weekday().to_monday_zero_offset()).rem_euclid(7).days())?;
+    let weekday = today.weekday().to_monday_zero_offset();
+    let friday = today.checked_add((4 - weekday).rem_euclid(7).days())?;
+    let sunday = today.checked_add((6 - weekday).days())?;
     let trip = demo::figures(today)?
         .cards
         .into_iter()
@@ -70,7 +65,7 @@ fn events() -> Result<Vec<(i64, Value)>> {
     let mut list = vec![];
     for (date, time, title) in [
         (friday, "19:00", "Family dinner"),
-        (friday.checked_add(2.days())?, "11:00", "Sunday brunch"),
+        (sunday, "11:00", "Sunday brunch"),
         (trip.checked_add(1.day())?, "14:00", "Birthday picnic"),
     ] {
         let start = instant(&date.to_string(), time).ok_or_else(unavailable)?;
@@ -82,35 +77,34 @@ fn events() -> Result<Vec<(i64, Value)>> {
             }),
         ));
     }
+    list.sort_by_key(|(start, _)| *start);
     Ok(list)
 }
 
 pub(super) async fn next(now: i64) -> Result<(Value, String)> {
-    let (_, event) = events()?
+    let (at, event) = events()?
         .into_iter()
         .find(|(start, _)| *start + 7200 > now)
         .ok_or_else(unavailable)?;
-    Ok((event, note(local(now)?.date(), None).await))
+    let date = local(at)?.date();
+    Ok((event, note(date, date).await))
 }
 
 pub(super) async fn check(windows: &[Window], start: Date, end: Date) -> Result<(Vec<Option<i64>>, String)> {
-    let events = events()?.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
-    let conflicts = Google::conflicts(windows, Some(ZONE), &events)?;
-    let mut detail = String::new();
-    if let Some(at) = conflicts[0] {
-        let at = local(at)?;
-        if let Some(title) = events
-            .iter()
-            .find(|e| e["start"]["dateTime"] == at.timestamp().to_string())
-            .and_then(|e| e["summary"].as_str())
-        {
-            detail = format!(
-                " {title}, {}–{} (Amsterdam).",
-                at.strftime("%H:%M"),
-                local(at.timestamp().as_second() + 7200)?.strftime("%H:%M")
-            );
+    let mut list = vec![];
+    let mut lines = vec![];
+    for (at, event) in events()? {
+        if (windows[0].start..windows[0].end).contains(&at) {
+            let title = event["summary"].as_str().ok_or_else(unavailable)?;
+            lines.push(format!(
+                "{} · {title}, {}–{} (Amsterdam).",
+                local(at)?.strftime("%A %-d %b"),
+                local(at)?.strftime("%H:%M"),
+                local(at + 7200)?.strftime("%H:%M")
+            ));
         }
+        list.push(event);
     }
-    detail.push_str(&note(start, Some(end)).await);
-    Ok((conflicts, detail))
+    let conflicts = Google::conflicts(windows, Some(ZONE), &list)?;
+    Ok((conflicts, lines.join("\n") + &note(start, end).await))
 }

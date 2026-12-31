@@ -173,7 +173,7 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
     };
     let clash = local(first)?.date();
     let mut text = if guest {
-        format!("{} ·{detail}", clash.strftime("%A %-d %b"))
+        detail
     } else {
         format!("Busy on the family calendar on {clash}.")
     };
@@ -187,6 +187,12 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
             text.push_str(&format!(
                 "\n{} looks clear.",
                 start.checked_add(offset)?.strftime("%A %-d %b")
+            ));
+        } else if guest {
+            text.push_str(&format!(
+                "\n{} to {} looks clear.",
+                start.checked_add(offset)?.strftime("%-d %b"),
+                end.checked_add(offset)?.strftime("%-d %b")
             ));
         } else {
             text.push_str(&format!(

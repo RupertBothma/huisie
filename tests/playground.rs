@@ -1,5 +1,5 @@
 use app::household::intake::conversation::{ConversationAgent, Help, Moment, Participation};
-use laravel::{Result, ai::Agent, db, testing::prelude::*};
+use laravel::{Result, ai::Agent, db, http::client, testing::prelude::*};
 use serde_json::{Value, json};
 #[path = "support/authkit.rs"]
 #[allow(dead_code)]
@@ -45,6 +45,19 @@ async fn chat_and_board_share_only_this_visitors_data(_app: Application) -> Resu
     let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
     app.command("migrate").await.assert_successful();
     app.scope(async || -> Result<()> {
+        let _http = client::fake()
+            .with(
+                "*/user_management/authorize*",
+                client::response()
+                    .status(302)
+                    .header("location", "https://error.workos.com/redirect-uri-invalid"),
+            )
+            .prevent_stray_requests();
+        app.get("/").await.assert_inertia().equals("room.workos", false);
+        app.get("/auth/workos")
+            .await
+            .assert_redirect_to("/")
+            .assert_session_missing("workos_attempt");
         app.post("/api/telegram").await.assert_not_found();
         app.post("/chat").json(json!({"text":"test"})).await.assert_status(401);
         let first = open(&app).await;
@@ -122,6 +135,15 @@ async fn demo_login_retires_the_guest_without_binding_a_household_account(_app: 
     let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
     app.command("migrate").await.assert_successful();
     app.scope(async || -> Result<()> {
+        let _http = client::fake()
+            .with("*/user_management/authorize*", client::sequence()
+                .push(client::response().status(302).header("location", "https://error.workos.com/redirect-uri-invalid"))
+                .push(client::response().status(302)
+                    .header("location","https://example.authkit.app/bootstrap?redirect_uri=https%3A%2F%2Fdemo.example.test%2Fauth%2Fworkos%2Fcallback")))
+            .prevent_stray_requests();
+        app.get("/").await.assert_inertia().equals("room.workos", false);
+        app.travel(3.minutes());
+        app.get("/").await.assert_inertia().equals("room.workos", true);
         let start = app.get("/auth/workos").await;
         let redirect = laravel::http::client::reqwest::Url::parse(start.header("location").unwrap())?;
         assert!(
@@ -170,19 +192,22 @@ async fn demo_login_retires_the_guest_without_binding_a_household_account(_app: 
 
 #[laravel::test]
 async fn chat_reprices_a_trip_and_checks_a_public_calendar(_app: Application) -> Result<()> {
-    use laravel::http::client;
     let dir = tempfile::tempdir()?;
     let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
     app.command("migrate").await.assert_successful();
     app.scope(async || -> Result<()> {
         app.travel_to("2026-12-31T11:56:00Z".parse::<laravel::time::Timestamp>()?);
-        let _http=client::fake().with("https://calendar.google.com/calendar/ical/*",
+        let _http=client::fake().with("*/user_management/authorize*",client::failed_connection())
+          .with("https://calendar.google.com/calendar/ical/*",
           "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20270101\nSUMMARY:New Year's Day\nSTATUS:CONFIRMED\nEND:VEVENT\nEND:VCALENDAR").prevent_stray_requests();
         let guest=open(&app).await;
         let day=send(&app,&guest,json!({"text":"/dates 2027-01-01"})).await;
         assert!(day["text"].as_str().unwrap().contains("Family dinner"),"{day}");
         assert!(day["text"].as_str().unwrap().contains("New Year's Day"),"{day}");
         assert!(!day["text"].as_str().unwrap().contains("price"));
+        let weekend=send(&app,&guest,json!({"text":"/dates 2027-01-01 2027-01-03"})).await;
+        let events=weekend["text"].as_str().unwrap();
+        assert!(events.contains("Family dinner") && events.contains("Sunday brunch") && !events.contains("price"),"{events}");
         let next=send(&app,&guest,json!({"text":"/next"})).await;
         assert!(next["text"].as_str().unwrap().contains("Family dinner"));
         let trip=|moment,question,amount|Participation{moment,source:0, request:Some(serde_json::from_value(

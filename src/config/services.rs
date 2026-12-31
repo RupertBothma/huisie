@@ -441,7 +441,7 @@ impl Telegram {
     }
 }
 
-fn private_client() -> client::Client {
+pub(crate) fn private_client() -> client::Client {
     client::Client::new()
         .configure_transport(|builder| {
             builder
