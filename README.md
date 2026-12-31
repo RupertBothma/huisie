@@ -8,6 +8,16 @@ Huisie helps couples turn a Telegram conversation into a shared plan. Either par
 
 [![After dinner. Two cats, one trip to Porto and a car in June. Play the 57-second Huisie film.](demo/public/media/huisie.jpg)](https://rupertbothma.github.io/huisie/#watch)
 
+## Three languages, one Telegram group
+
+We speak **Afrikaans, English and Dutch** at home. When an idea strikes, either of us can send a voice note in whichever language comes first, even if we switch halfway through.
+
+> **Example voice note**<br>
+> “Wat van Porto in Mei? Say it costs €1,500. Kunnen we dan in juni nog een auto kopen?”<br>
+> *What about Porto in May? Say it costs €1,500. Can we still buy a car in June?*
+
+[Deepgram](https://developers.deepgram.com/docs/multilingual-code-switching) transcribes all three languages in one voice note. Huisie checks the saved trip dates against Google Calendar and shows when we could afford the car. [Bilingual families can skip the mental translation too.](https://x.com/Rupert_Bothma/status/2138683921428623798)
+
 ## Try it in under a minute
 
 1. [Open Pip and Mo’s chat](https://rupertbothma.github.io/huisie/#chat) and choose **Ask about €1,500**. Mo only changes the price. Huisie remembers Porto, the dates and the €300 deposit.
