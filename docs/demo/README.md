@@ -2,11 +2,11 @@
 
 Pip and Mo have talked about Porto since Easter. By Christmas they’ve paid off the sofa and still haven’t picked a week. They want to go in May. They also need a replacement car in June.
 
-**[Try the walkthrough](https://rupertbothma.github.io/huisie/)** · [Watch After dinner · 57s](https://rupertbothma.github.io/huisie/#watch) · [See the Hack-mas post](https://x.com/Rupert_Bothma/status/2138678192193830986)
+**[Chat with Huisie live](https://rupertbothma.github.io/huisie/)** · [Guided replay](https://rupertbothma.github.io/huisie/#chat) · [Watch After dinner · 57s](https://rupertbothma.github.io/huisie/#watch) · [See the Hack-mas post](https://x.com/Rupert_Bothma/status/2138678192193830986)
 
-Start with **Ask about €1,500** and then **Explore the timeline**. Pick April and July in turn. The orange block is an extra month of saving for the car.
+In the **live chat**, ask “Could we go to Porto?” Switch partners and follow up with “What if the trip costs €1,500 instead?” Or send a voice note asking about Friday. The agent checks sample household events alongside public Dutch holidays from Google Calendar. Your chat and board reset together after 30 minutes. Use fictional details only.
 
-> The public walkthrough uses a fictional household, a sample calendar and forecasts produced by Huisie’s Rust engine. Telegram replies are replayed. You can play both sides of a decision in this tab. The private app requires separate WorkOS passkeys. No real chat, calendar, account or payment is connected here.
+In the **guided replay**, choose **Ask about €1,500** and then **Explore the timeline**. Pick April and July in turn. The orange block is an extra month of saving for the car. The screenshots below use fixed dates so you can follow along any time.
 
 ## Four short films
 
@@ -107,6 +107,6 @@ Each exercise starts from the same household. Changing a preview in one exercise
 
 The household agent runs on a Fly.io Sprite. The **Deepgram** and **OpenAI** Sprites connectors handle transcription and language understanding. Laravel for Rust handles application logic, and the projection engine calculates in integer euro cents. SQLite holds the household records. The board uses Inertia, React and TypeScript.
 
-The public site reuses the board and timeline components with precomputed examples. The group chat is a reconstruction using the bot’s test responses, with separate fictional identities for Pip and Mo. The screenshots come from the public walkthrough. The cat scene was created with Higgsfield and narration with ElevenLabs. The public demo never calls the private agent.
+The [web chat](../../src/http/handlers/chat.rs) sends each turn through the agent and keeps [a disposable plan per visitor](../../src/household/playground.rs). OpenAI processes the text and screenshots. Deepgram transcribes voice notes. The public demo cannot send to the private Telegram group or access its calendar. The guided replay uses the bot’s recorded test replies and precomputed forecasts. We used Higgsfield for the cat scene and ElevenLabs for narration.
 
 [Back to Huisie](../../README.md) · [Try it without signing in](https://rupertbothma.github.io/huisie/)

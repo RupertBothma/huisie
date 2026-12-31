@@ -97,6 +97,17 @@ table {
         padding: 3px 8px;
         font-weight: 630;
     }
+    .demo-flag a {
+        margin-left: auto;
+        background: #165c49;
+        color: white;
+        font-weight: 650;
+        border-radius: 12px;
+        padding: 11px 14px;
+    }
+    .demo-flag a:hover {
+        background: #104537;
+    }
     main {
         padding: 22px 0 52px;
     }

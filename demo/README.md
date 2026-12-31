@@ -1,6 +1,6 @@
 # Build the public walkthrough
 
-[Try the walkthrough](https://rupertbothma.github.io/huisie/) · [Read the illustrated guide](../docs/demo/README.md)
+[Live chat](https://rupertbothma.github.io/huisie/) · [Guided replay](https://rupertbothma.github.io/huisie/#chat) · [Illustrated guide](../docs/demo/README.md)
 
 From a clean checkout, use the [project prerequisites](../README.md#try-it-locally). No household credentials, external accounts or private database are needed. Leave `.env` absent.
 
@@ -12,6 +12,8 @@ python3 -m http.server 4173 --bind 127.0.0.1 --directory demo/dist
 ```
 
 Open [the local demo](http://127.0.0.1:4173/). To publish a static copy, serve **only the contents of `demo/dist/`**. Keep the trailing slash on the base URL. The public site uses relative asset paths and hash navigation.
+
+The default build stays on the static walkthrough. For the Hack-mas site we set `VITE_HUISIE_LIVE_CHAT` to the public HTTPS origin of the dedicated demo Sprite at build time. The root then opens the [live agent](../src/http/handlers/chat.rs). Hash links such as `#chat` and `#watch` still open the replay and films. Only the public demo URL belongs in that variable. Never use a private household URL or credentials.
 
 ## Where the numbers come from
 

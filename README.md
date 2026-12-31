@@ -12,7 +12,9 @@ My wife and I wanted to [ask everyday questions](https://x.com/Rupert_Bothma/sta
 
 We can try a new priority on the [shared Kanban board](https://rupertbothma.github.io/huisie/#board) and see which dates would change. Both partners must approve the same plan before it takes effect.
 
-**[Try the interactive demo](https://rupertbothma.github.io/huisie/)** · **[Watch the 57-second film](https://rupertbothma.github.io/huisie/#watch)** · [Follow all seven journeys](docs/demo/README.md) · [Hack-mas on X](https://x.com/Rupert_Bothma/status/2138678192193830986)
+**[Chat with Huisie live](https://rupertbothma.github.io/huisie/)** · **[Watch the 57-second film](https://rupertbothma.github.io/huisie/#watch)** · [Guided replay](https://rupertbothma.github.io/huisie/#chat) · [All seven journeys](docs/demo/README.md) · [Hack-mas on X](https://x.com/Rupert_Bothma/status/2138678192193830986)
+
+Try **“Are we free on Friday?”** as a voice note, or type a question of your own. The web chat runs the household agent with fictional finances and events. You can play both partners. No Telegram account needed.
 
 ## Set up your own Huisie
 
@@ -36,13 +38,15 @@ We speak **Afrikaans, English and Dutch** at home. Either of us can share an ide
 
 [Deepgram](https://developers.deepgram.com/docs/multilingual-code-switching) transcribes all three languages in one voice note. Huisie checks Friday evening against our shared calendar and replies in the group. [Bilingual families can skip the mental translation too.](https://x.com/Rupert_Bothma/status/2138683921428623798)
 
-## Try it in under a minute
+## Try the live agent in under a minute
 
-1. [Check the calendar](https://rupertbothma.github.io/huisie/#chat). Spot the clash on **9 May**, then choose **Ask about €1,500**. Huisie remembers the dates and deposit.
-2. [Check a purchase](https://rupertbothma.github.io/huisie/#money). Compare **€130** headphones with **€80**. The first pair fits the monthly budget but would leave cash €30 below the household minimum.
-3. [Reorder savings goals](https://rupertbothma.github.io/huisie/#goals). Choose **Approve as Pip**, then **Home first**. Check the new dates and see why both partners have to vote again.
+1. [Open the group chat](https://rupertbothma.github.io/huisie/) and ask **“Could we go to Porto?”** Look for the clash and a free week.
+2. Switch from Pip to Mo and ask **“What if it costs €1,500 instead?”** Huisie keeps the dates and deposit, then recalculates how the trip would affect the car.
+3. Open the timeline or save the quote to the shared board. Try **“Can we afford €80 headphones?”** to see how this month’s spending and cash cushion differ.
 
-The public walkthrough uses fictional figures, replayed Telegram replies and simulated votes. It needs no account. The separate household app runs on a Fly.io Sprite and uses WorkOS passkeys. The demo has no access to the private group or calendar.
+**One Sprite, separate sessions.** Each browser session gets its own chat and plan for 30 minutes. Reset starts fresh. Calendar checks combine sample events with public Dutch holidays from Google Calendar. No message goes to Telegram, no calendar is changed and no money moves.
+
+Use fictional details only. Deepgram transcribes voice notes. OpenAI processes the text and any screenshots. The [guided replay](https://rupertbothma.github.io/huisie/#chat) uses fixed examples and works without those services. The private household uses separate WorkOS passkeys for the two partners.
 
 | [The follow-up · 34s](https://rupertbothma.github.io/huisie/#telegram) | [The headphones · 25s](https://rupertbothma.github.io/huisie/#purchase) | [When costs rise · 30s](https://rupertbothma.github.io/huisie/#priorities) |
 | --- | --- | --- |

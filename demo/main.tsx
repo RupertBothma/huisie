@@ -30,6 +30,10 @@ const {
 } = JSON.parse(figures);
 
 const repo = 'https://github.com/RupertBothma/huisie';
+const live = import.meta.env.VITE_HUISIE_LIVE_CHAT as string | undefined;
+if (live && !/^https:\/\/huisie-demo-[a-z0-9-]+\.sprites\.app\/?$/.test(live)) {
+    throw new Error('Use the dedicated Huisie demo Sprite URL.');
+}
 const films = [
     ['watch', 'huisie', 'After dinner', 'Our Hack-mas film'],
     ['telegram', 'telegram', 'The follow-up', 'Telegram and Porto'],
@@ -633,7 +637,9 @@ function Tour() {
                     </div>
                 </header>
                 <div className="demo-flag">
-                    <span>Fictional household</span> <span>Interactive demo · No sign-in</span>
+                    <span>Guided replay</span>
+                    <span>Fictional household</span>
+                    {live && <a href={live}>Chat with Huisie ↗</a>}
                 </div>
                 <main tabIndex={-1}>
                     {page === 'chat' ? (
@@ -659,4 +665,8 @@ function Tour() {
         </div>
     );
 }
-createRoot(document.getElementById('root')!).render(<Tour />);
+if (live && !location.hash) {
+    location.replace(live);
+} else {
+    createRoot(document.getElementById('root')!).render(<Tour />);
+}

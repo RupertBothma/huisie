@@ -6,7 +6,7 @@ Huisie helps two people ask about their shared calendar, budget and goals in a p
 
 **“Would you like to try Huisie with fictional figures first, or set up your own private household?”**
 
-- **Try it first.** Open the [interactive demo](https://rupertbothma.github.io/huisie/). Try changing a price and see which goal moves. No accounts, installation or payments. Stop here until the household asks to continue.
+- **Try it first.** Open the [live chat](https://rupertbothma.github.io/huisie/) with fictional details or follow the [guided replay](https://rupertbothma.github.io/huisie/#chat). Try changing a price and see which goal moves. No account, installation or payment needed. Stop here until the household asks to continue.
 - **Our own household.** The current installer supports two partners, euros and Amsterdam time. It uses a trusted Mac, local Docker and a new persistent [Fly.io Sprite](https://docs.fly.io/sprites/quickstart) in the owner's personal organisation. The board starts empty. Huisie cannot move money, book trips or change the calendar.
 
 ## How to guide the household
