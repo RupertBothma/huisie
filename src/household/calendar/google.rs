@@ -205,13 +205,17 @@ impl Google {
             json!({"timeMin":start.timestamp().to_string(),"timeMax":end.timestamp().to_string(),"singleEvents":true}),
             "id,status,transparency,start,end", None
         ).await?;
+        Self::conflicts(windows, zone.as_deref(), events)
+    }
+
+    pub(super) fn conflicts(windows: &[Window], zone: Option<&str>, events: Vec<Value>) -> Result<Vec<Option<i64>>> {
         let mut conflicts = vec![None; windows.len()];
         for event in events {
             if event["status"] == "cancelled" || event["transparency"] == "transparent" {
                 continue;
             }
-            let from = instant(&event["start"], zone.as_deref()).ok_or_else(unavailable)?;
-            let to = instant(&event["end"], zone.as_deref()).ok_or_else(unavailable)?;
+            let from = instant(&event["start"], zone).ok_or_else(unavailable)?;
+            let to = instant(&event["end"], zone).ok_or_else(unavailable)?;
             if to <= from {
                 return Err(unavailable());
             }

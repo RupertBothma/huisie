@@ -25,6 +25,7 @@ FILES = {CASES, "Cargo.lock", "Cargo.toml", "build.rs", "rustfmt.toml", "databas
          "pi/package.json", "pi/package-lock.json", "deploy/build", "deploy/run",
          "deploy/credentials.py", "deploy/sprite.py", "package.json", "package-lock.json", "vite.config.ts",
          "tsconfig.json", "resources/views/app.html", "resources/js/app.tsx", "resources/js/pages/Plan.tsx",
+         "resources/js/chatMedia.ts", "resources/css/chat.css", "resources/js/pages/Chat.tsx",
          "resources/css/app.css", "resources/css/plan.css", "public/plan/manifest.webmanifest",
          "src/household/planning/assistant/fonts/Inter-Regular.ttf", "src/household/planning/assistant/fonts/Inter-Bold.ttf",
          "src/household/planning/assistant/fonts/LICENSE.txt",

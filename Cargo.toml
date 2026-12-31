@@ -10,6 +10,7 @@ publish = false
 name = "app"
 
 [dependencies]
+base64 = "0.22.1"
 gcp_auth = "0.13.1"
 laravel-rust = { version = "0.7", features = ["database-sqlite", "ai"] }
 mimalloc = "0.1"
@@ -20,7 +21,7 @@ sha2 = "0.11"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "time", "net"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "time", "net", "sync"] }
 tracing = "0.1"
 workos = "4.1.0"
 

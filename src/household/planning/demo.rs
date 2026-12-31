@@ -3,6 +3,43 @@ use super::super::home;
 use super::*;
 use laravel::Result;
 
+pub(crate) async fn seed_room(name: &str, expires: i64) -> Result<()> {
+    let scope = Scope {
+        chat_id: 0,
+        actor_id: 1,
+        access_epoch: 1,
+        update_id: 0,
+        inbox_attempt: None,
+    };
+    db::transaction(async |tx| {
+        if !super::super::playground::enabled()
+            || db::query!(tx, "SELECT fictional FROM huisie_installation WHERE id=1").scalar::<i64>().await? != Some(1)
+            || db::query!(tx, "SELECT 1 FROM goals LIMIT 1").scalar::<i64>().await?.is_some()
+        {
+            return Err(unavailable());
+        }
+        tx.query("CREATE TABLE guest_room (name TEXT PRIMARY KEY, expires INTEGER NOT NULL,
+            actor INTEGER NOT NULL CHECK(actor IN (1,2)), turns INTEGER NOT NULL DEFAULT 0) STRICT").statement().await?;
+        tx.query("CREATE TABLE guest_chat (id INTEGER PRIMARY KEY, body TEXT NOT NULL, context TEXT, expires INTEGER NOT NULL) STRICT")
+            .statement().await?;
+        db::query!(tx, "INSERT INTO guest_room(name,expires,actor) VALUES({name},{expires},1)").insert().await?;
+        let state = figures(amsterdam_now()?.date())?;
+        for card in &state.cards {
+            let r = &card.rule;
+            let status = if r.status == Stage::Active { "active" } else { "idea" };
+            db::query!(tx,"INSERT INTO goals(id,chat_id,name,priority,status,monthly,protected,target,deadline,next_task)
+                VALUES({r.id},0,{r.name},{r.id},{status},{r.monthly},{r.minimum},{r.target},{r.deadline},{card.task})")
+                .insert().await?;
+            ledger::save_terms(&scope, r.id, r).await?;
+            if card.actual > 0 {
+                db::query!(tx,"INSERT INTO goal_deposits(chat_id,goal_id,amount,deposit_date,opening)
+                    VALUES(0,{r.id},{card.actual},{state.today},1)").insert().await?;
+            }
+        }
+        ledger::save_profile(&scope, state.profile.as_ref().ok_or_else(unavailable)?).await
+    }).await
+}
+
 pub(crate) async fn active() -> Result<bool> {
     Ok(home::enabled()
         && db::query!("SELECT finance_demo FROM huisie_installation WHERE id=1")
@@ -39,7 +76,7 @@ pub(crate) async fn switch(enabled: bool) -> Result<bool> {
     Ok(changed == 1)
 }
 
-pub(super) fn figures(today: Date) -> Result<Snapshot> {
+pub(in crate::household) fn figures(today: Date) -> Result<Snapshot> {
     let next = |day: i8| -> Result<Date> {
         let date = Date::new(today.year(), today.month(), day)?;
         Ok(if date < today {

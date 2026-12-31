@@ -233,22 +233,36 @@ pub async fn transcribe(ogg: &[u8]) -> Result<Transcript> {
     if !ogg.starts_with(b"OggS") || ogg.len() > telegram::MAX_MEDIA {
         return Err(unavailable());
     }
+    listen(ogg, "audio/ogg", "").await
+}
+
+pub(crate) async fn voice_note(pcm: &[u8]) -> Result<Transcript> {
+    // One channel of signed 16-bit samples at 16 kHz, at most 30 seconds.
+    if !(3_200..=960_000).contains(&pcm.len()) || !pcm.len().is_multiple_of(2) {
+        return Err(unavailable());
+    }
+    listen(
+        pcm,
+        "application/octet-stream",
+        "&encoding=linear16&sample_rate=16000&channels=1",
+    )
+    .await
+}
+
+async fn listen(bytes: &[u8], mime: &'static str, format: &str) -> Result<Transcript> {
     let config = laravel::config();
     let huisie = config.section::<Huisie>();
     let service = huisie.deepgram.as_ref().ok_or_else(unavailable)?;
     let base = service.base.trim_end_matches('/');
     let digits = if super::home::agent() { "&numerals=true" } else { "" };
-    let mut request = huisie
-        .telegram
-        .as_ref()
-        .ok_or_else(unavailable)?
+    let mut request = service
         .client
         .post(format!(
-            "{base}/v1/listen?model=nova-3&language=multi&language_hint=af&language_hint=en&language_hint=nl{digits}"
+            "{base}/v1/listen?model=nova-3&language=multi&language_hint=af&language_hint=en&language_hint=nl{digits}{format}"
         ))
         .redact_url()
         .timeout(20.seconds())
-        .body(ogg.to_vec(), "audio/ogg");
+        .body(bytes.to_vec(), mime);
     if let Some(key) = &service.key {
         request = request.header("authorization", format!("Token {key}"));
     }
@@ -292,7 +306,9 @@ pub(super) async fn extract_requests(
     interpret(text, speech, attachment, today, editing, focus).await
 }
 
-async fn read(input: Input) -> Result<(String, Option<Vec<Word>>, Option<Attachment>)> {
+pub(super) type Evidence = (String, Option<Vec<Word>>, Option<Attachment>);
+
+pub(super) async fn read(input: Input) -> Result<Evidence> {
     match input {
         Input::Text { text, .. } => Ok((text, None, None)),
         Input::Voice { file_id, .. } => {

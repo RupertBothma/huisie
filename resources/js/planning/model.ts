@@ -233,6 +233,7 @@ export interface PreviewResponse {
 }
 
 export interface Controls {
+    playground?: boolean;
     home: boolean;
     signOut: (everywhere: boolean) => void;
     data: Household;

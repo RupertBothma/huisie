@@ -184,6 +184,15 @@ pub(crate) async fn payday(tg: &Telegram, now: i64) -> Result<()> {
 }
 
 pub(super) async fn preview_context(reference: &str) -> Result<Option<String>> {
+    if super::playground::enabled() {
+        let Some(id) = reference.parse::<i64>().ok().filter(|v| *v > 0) else {
+            return Ok(None);
+        };
+        let now = wall_now();
+        return db::query!("SELECT context FROM guest_chat WHERE id={id} AND expires>{now} AND context IS NOT NULL")
+            .scalar::<String>()
+            .await;
+    }
     let config = laravel::config();
     let Some(tg) = &config.section::<crate::config::services::Huisie>().telegram else {
         return Ok(None);

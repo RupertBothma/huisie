@@ -12,6 +12,7 @@ pub struct Sentry {
 }
 
 pub struct Huisie {
+    pub(crate) playground: Option<std::sync::Arc<crate::household::playground::Rooms>>,
     pub(crate) home: Option<Home>,
     pub(crate) authkit: Option<AuthKit>,
     pub fictional: bool,
@@ -44,28 +45,37 @@ pub(crate) struct AuthKit {
 }
 
 impl AuthKit {
-    fn from_env(config: &Config, env: &Env, testing: bool) -> Option<Self> {
+    fn from_env(config: &Config, env: &Env, testing: bool, playground: bool) -> Option<Self> {
         use sha2::{Digest, Sha256};
-        let id = env.get::<String>("WORKOS_CLIENT_ID")?;
-        let emails = [
-            env.get::<String>("HUISIE_EMAIL_A")?,
-            env.get::<String>("HUISIE_EMAIL_B")?,
-        ];
+        let id = env.get::<String>(if playground {
+            "HUISIE_DEMO_CLIENT_ID"
+        } else {
+            "WORKOS_CLIENT_ID"
+        })?;
+        let emails = if playground {
+            [String::new(), String::new()]
+        } else {
+            [
+                env.get::<String>("HUISIE_EMAIL_A")?,
+                env.get::<String>("HUISIE_EMAIL_B")?,
+            ]
+        };
         let key = config.app.key.as_deref()?;
         let origin = client::reqwest::Url::parse(&config.app.url).ok()?;
         if !id.strip_prefix("client_").is_some_and(safe_token)
-            || emails[0].eq_ignore_ascii_case(&emails[1])
-            || emails.iter().any(|email| {
-                email.len() > 254
-                    || !email.bytes().all(|b| b.is_ascii_graphic())
-                    || !email.split_once('@').is_some_and(|(local, domain)| {
-                        !local.is_empty()
-                            && !domain.contains('@')
-                            && domain.contains('.')
-                            && !domain.starts_with('.')
-                            && !domain.ends_with('.')
-                    })
-            })
+            || (!playground
+                && (emails[0].eq_ignore_ascii_case(&emails[1])
+                    || emails.iter().any(|email| {
+                        email.len() > 254
+                            || !email.bytes().all(|b| b.is_ascii_graphic())
+                            || !email.split_once('@').is_some_and(|(local, domain)| {
+                                !local.is_empty()
+                                    && !domain.contains('@')
+                                    && domain.contains('.')
+                                    && !domain.starts_with('.')
+                                    && !domain.ends_with('.')
+                            })
+                    })))
             || key.len() < 32
             || !(origin.scheme() == "https"
                 || (origin.scheme() == "http" && matches!(origin.host_str(), Some("localhost" | "127.0.0.1"))))
@@ -146,6 +156,7 @@ pub(crate) struct GoogleCalendar {
 }
 
 pub(crate) struct Deepgram {
+    pub client: client::Client,
     pub base: String,
     pub key: Option<String>,
 }
@@ -186,7 +197,11 @@ pub(crate) fn configure(config: &mut Config, env: &Env) {
                 .default_model(env.get::<String>("OPENAI_MODEL").unwrap_or_else(|| "fixture".into())),
         );
         config.set(ai);
-        Some(Deepgram { base, key: None })
+        Some(Deepgram {
+            base,
+            key: None,
+            client: private_client(),
+        })
     } else if let Some(base) = env.get::<String>("DEEPGRAM_GATEWAY_BASE_URL") {
         let internal = sprite
             && base
@@ -202,52 +217,83 @@ pub(crate) fn configure(config: &mut Config, env: &Env) {
                     && url.query().is_none()
                     && url.fragment().is_none()
             })
-            .map(|_| Deepgram { base, key: None })
+            .map(|_| Deepgram {
+                base,
+                key: None,
+                client: private_client(),
+            })
     } else {
         env.get::<String>("DEEPGRAM_API_KEY").map(|key| Deepgram {
+            client: private_client(),
             base: "https://api.deepgram.com".into(),
             key: Some(key),
         })
     };
     let calendar = GoogleCalendar::from_env(config, env, testing, test_port);
     let telegram = Telegram::from_env(env, test_port);
-    let agent = env.get::<bool>("HUISIE_HOME_AGENT") == Some(true);
+    let playground = env.get::<bool>("HUISIE_PLAYGROUND") == Some(true);
+    let agent = playground || env.get::<bool>("HUISIE_HOME_AGENT") == Some(true);
     let transferred = env.get::<bool>("HUISIE_HOME_TRANSFER") == Some(true);
-    let home = env.get::<bool>("HUISIE_HOME").unwrap_or(false).then(|| Home {
+    let private_home = env.get::<bool>("HUISIE_HOME").unwrap_or(false);
+    let home = (private_home || playground).then(|| Home {
         agent,
         transferred,
         names: [
             env.get("HUISIE_NAME_A").unwrap_or_else(|| "Partner A".to_owned()),
             env.get("HUISIE_NAME_B").unwrap_or_else(|| "Partner B".to_owned()),
         ],
-        secure: !fictional
-            && (!agent || telegram.is_some())
-            && (testing || (!agent && !transferred) || sprite)
-            && env.get::<String>("HUISIE_FICTIONAL_DATABASE_URL").is_none()
-            && env.get::<bool>("HUISIE_DEMO_BOT_ADMIN") != Some(true)
-            && (testing
-                || (mode.as_deref() == Some("production")
-                    && env.get::<bool>("APP_DEBUG") == Some(false)
-                    && env
-                        .get::<String>("APP_URL")
-                        .and_then(|url| client::reqwest::Url::parse(&url).ok())
-                        .is_some_and(|url| {
-                            url.scheme() == "https"
-                                && url.username().is_empty()
-                                && url.password().is_none()
-                                && url
-                                    .host_str()
-                                    .is_some_and(|host| !sprite || host.ends_with(".sprites.app"))
-                                && url.path() == "/"
-                                && url.query().is_none()
-                                && url.fragment().is_none()
-                        })
-                    && env.get::<String>("SESSION_DRIVER").as_deref() == Some("database")
-                    && env.get::<String>("SESSION_DOMAIN").is_none()
-                    && env.get::<bool>("SESSION_ENCRYPT") == Some(true)
-                    && env.get::<bool>("SESSION_SECURE_COOKIE") == Some(true)
-                    && (1..=120).contains(&env.get::<i64>("SESSION_LIFETIME").unwrap_or(120))
-                    && config.database.default == "sqlite")),
+        secure: if playground {
+            fictional
+                && !private_home
+                && !transferred
+                && telegram.is_none()
+                && calendar.is_none()
+                && env.get::<String>("WORKOS_CLIENT_ID").is_none()
+                && env.get::<String>("HUISIE_EMAIL_A").is_none()
+                && env.get::<String>("HUISIE_EMAIL_B").is_none()
+                && env.get::<String>("SESSION_DOMAIN").is_none()
+                && env.get::<String>("WORKOS_API_KEY").is_none()
+                && env.get::<String>("SESSION_DRIVER").as_deref() == Some("memory")
+                && (testing
+                    || (env.get::<bool>("APP_DEBUG") == Some(false)
+                        && env.get::<bool>("SESSION_SECURE_COOKIE") == Some(true)
+                        && env.get::<bool>("SESSION_ENCRYPT") == Some(true)
+                        && env.get::<i64>("SESSION_LIFETIME") == Some(30)
+                        && env.get::<bool>("SESSION_EXPIRE_ON_CLOSE") == Some(true)
+                        && config.app.url.starts_with("https://huisie-demo-")
+                        && config.app.url.ends_with(".sprites.app")
+                        && sprite
+                        && env.get::<String>("SPRITE_NAME").as_deref() == Some("huisie-demo")))
+        } else {
+            !fictional
+                && (!agent || telegram.is_some())
+                && (testing || (!agent && !transferred) || sprite)
+                && env.get::<String>("HUISIE_FICTIONAL_DATABASE_URL").is_none()
+                && env.get::<bool>("HUISIE_DEMO_BOT_ADMIN") != Some(true)
+                && (testing
+                    || (mode.as_deref() == Some("production")
+                        && env.get::<bool>("APP_DEBUG") == Some(false)
+                        && env
+                            .get::<String>("APP_URL")
+                            .and_then(|url| client::reqwest::Url::parse(&url).ok())
+                            .is_some_and(|url| {
+                                url.scheme() == "https"
+                                    && url.username().is_empty()
+                                    && url.password().is_none()
+                                    && url
+                                        .host_str()
+                                        .is_some_and(|host| !sprite || host.ends_with(".sprites.app"))
+                                    && url.path() == "/"
+                                    && url.query().is_none()
+                                    && url.fragment().is_none()
+                            })
+                        && env.get::<String>("SESSION_DRIVER").as_deref() == Some("database")
+                        && env.get::<String>("SESSION_DOMAIN").is_none()
+                        && env.get::<bool>("SESSION_ENCRYPT") == Some(true)
+                        && env.get::<bool>("SESSION_SECURE_COOKIE") == Some(true)
+                        && (1..=120).contains(&env.get::<i64>("SESSION_LIFETIME").unwrap_or(120))
+                        && config.database.default == "sqlite"))
+        },
         integrations_valid: (telegram
             .as_ref()
             .is_some_and(|tg| tg.username.as_deref().is_some_and(safe_token) && (testing || tg.secret.len() >= 32))
@@ -267,8 +313,9 @@ pub(crate) fn configure(config: &mut Config, env: &Env) {
     });
     let private = home.is_some();
     config.set(Huisie {
+        playground: playground.then(Default::default),
         home,
-        authkit: AuthKit::from_env(config, env, testing),
+        authkit: AuthKit::from_env(config, env, testing, playground),
         calendar,
         pi: if private {
             None
@@ -293,7 +340,7 @@ impl Huisie {
         if let Some(home) = &self.home
             && (!home.secure
                 || !home.integrations_valid
-                || self.authkit.is_none()
+                || (self.authkit.is_none() && self.playground.is_none())
                 || !crate::household::valid_names(&home.names[0], &home.names[1]))
         {
             return Err(laravel::Error::msg(

@@ -28,6 +28,12 @@ export function PayDetails({ profile }: { profile?: Profile | null }) {
 }
 
 const icons = {
+    mic: 'M9 5a3 3 0 1 1 6 0v7a3 3 0 1 1-6 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6',
+    clip: 'M20 11 11 20a6 6 0 1 1-8-9l8-8a4.5 4.5 0 0 1 6.4 6.4l-8.5 8.5a2.5 2.5 0 1 1-3.5-3.5l8-8',
+    reply: 'M9 5 2 12l7 7v-4c7 0 10 1 13 5 0-8-4-11-13-11Z',
+    car: 'M3 11 6 5h12l3 6M3 11h18v7H3zM5 18v2m14-2v2M6 14h2m8 0h2',
+    clock: 'M12 2a10 10 0 1 0 .01 0M12 6v6l4 2',
+    chats: 'M20 11a9 8 0 0 1-9 8 9 8 0 0 1-4-1l-5 2 1.6-5a9 8 0 1 1 16.4-4M7 11h.3m3.7 0h.3m3.7 0h.3',
     people: 'M15 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1M8.5 4a3.5 3.5 0 1 0 .01 0M16 5a3 3 0 0 1 0 6m2 3a5 5 0 0 1 4 5v1',
     phone: 'M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM11 18h2',
     copy: 'M9 8h11v13H9zM15 5V3H4v13h2',

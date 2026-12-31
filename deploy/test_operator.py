@@ -47,6 +47,7 @@ class Operator(unittest.TestCase):
                      "database/schema/.gitkeep", "tests/journeys.rs", "deploy/sprite.py", h.CASES,
                      "resources/js/planning/model.ts", "resources/js/planning/Board.tsx", "resources/views/app.html",
                      "resources/js/pages/Plan.tsx", "package-lock.json", "vite.config.ts", "resources/css/plan.css",
+                     "resources/js/pages/Chat.tsx", "resources/js/chatMedia.ts", "resources/css/chat.css",
                      "public/plan/manifest.webmanifest", "public/plan/icon-180.png", "public/plan/icon-192.png",
                      "public/plan/icon-512.png"):
             self.assertTrue(h.in_release(name), name)

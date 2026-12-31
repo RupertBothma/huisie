@@ -9,6 +9,13 @@ use serde_json::{Value, json};
 
 pub(in crate::household) async fn next_message() -> Result<Value> {
     let now = domain_now();
+    if crate::household::playground::enabled() {
+        let (event, note) = super::guest::next(now).await?;
+        let mut message = preview(&event, now)?;
+        message["text"] = json!(format!("{}{note}", message["text"].as_str().ok_or_else(unavailable)?));
+        message.as_object_mut().unwrap().remove("url");
+        return Ok(message);
+    }
     let Some(event) = Google::open().await?.next(now).await? else {
         return Ok(json!({"text":"No upcoming events on the shared calendar."}));
     };

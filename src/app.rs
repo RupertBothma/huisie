@@ -60,6 +60,7 @@ pub fn configure() -> ApplicationBuilder {
         .with_middleware(|middleware, _| {
             middleware.prepend(household_routes);
             middleware.web(|web| {
+                web.append(crate::http::middleware::guest_room);
                 web.append(laravel::inertia::middleware(HandleInertiaRequests));
             });
         })

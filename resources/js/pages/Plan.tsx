@@ -1,6 +1,7 @@
 import '../../css/plan.css';
 import { Head } from '@inertiajs/react';
 import { useEffect, useRef, useState } from 'react';
+import { AccessError, api } from '../planning/api';
 import { Board } from '../planning/Board';
 import { Icon, Sheet, Wordmark } from '../planning/common';
 import { Decisions, ReviewPanel, Trial } from '../planning/Forecast';
@@ -20,43 +21,6 @@ import { Money, PurchaseForm, RefundForm, SnapshotForm } from '../planning/Money
 
 type Page = 'Goals' | 'Money' | 'Decisions';
 type Notice = { text: string; error?: boolean };
-class AccessError extends Error {}
-
-async function api<T>(path: string, body?: object, method = body ? 'POST' : 'GET'): Promise<T> {
-    const token = document.cookie
-        .split('; ')
-        .find((s) => s.startsWith('XSRF-TOKEN='))
-        ?.slice(11);
-    const response = await fetch('/plan/' + path, {
-        method,
-        cache: 'no-store',
-        credentials: 'same-origin',
-        headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-            'X-XSRF-TOKEN': decodeURIComponent(token ?? ''),
-        },
-        body: body ? JSON.stringify(body) : undefined,
-    });
-    if (response.status === 429) throw new Error('Too many requests. Wait a minute and try again.');
-    if ([401, 403, 419].includes(response.status))
-        throw new AccessError('Your session has ended. Sign in again to continue.');
-    if (path === 'household' && response.status === 409)
-        throw new Error('The names changed on another device. Close and refresh to see them before editing.');
-    if (path === 'household' && response.status === 422)
-        throw new Error(
-            'Use two different names with letters, spaces, numbers, apostrophes, full stops or hyphens. Keep each partner’s own label.',
-        );
-    if (!response.ok)
-        throw new Error(
-            response.status === 422
-                ? 'Check the amounts, names and dates.'
-                : 'Huisie could not finish that request. Refresh to check your plan.',
-        );
-    const result = await response.json();
-    if (result.error) throw new Error(result.error);
-    return result;
-}
 
 function title(panel: Panel) {
     switch (panel.type) {
@@ -145,14 +109,19 @@ export default function Plan({
     configured,
     home,
     rehearsal,
+    playground,
+    remaining,
     login_error,
 }: {
     configured: boolean;
     home: boolean;
     rehearsal: boolean;
+    playground: boolean;
+    remaining: number | null;
     login_error: string | null;
 }) {
     const [page, setPage] = useState<Page>('Goals');
+    const [guestEnd] = useState(() => Date.now() + (remaining ?? 0) * 1000);
     const [view, setView] = useState(0);
     const [stack, setStack] = useState<Panel[]>([]);
     const [data, setData] = useState<Household | null>(null);
@@ -235,6 +204,10 @@ export default function Plan({
         if (!link) return;
         history.replaceState(history.state, '', location.pathname);
         clear();
+        if (link === '#calendar' && snapshot.calendar) {
+            open({ type: 'calendar' });
+            return;
+        }
         if (link === '#money') {
             setPage('Money');
             return;
@@ -343,12 +316,16 @@ export default function Plan({
         const timer = window.setTimeout(
             () => {
                 forget();
-                setNotice({ text: 'Your session has ended. Sign in again to continue.' });
+                setNotice({
+                    text: playground
+                        ? 'This demo has ended. Return to chat for a new plan.'
+                        : 'Your session has ended. Sign in again to continue.',
+                });
             },
-            120 * 60 * 1000,
+            playground ? Math.max(0, guestEnd - Date.now()) : 120 * 60 * 1000,
         );
         return () => window.clearTimeout(timer);
-    }, [busy, data, home]);
+    }, [busy, data, home, playground, guestEnd]);
 
     useEffect(() => {
         if (!current) return;
@@ -423,7 +400,7 @@ export default function Plan({
             location.replace(result.logout);
         });
     }
-    const ui = data ? { data, busy, open, close, back, query, preview, save, rename, home, signOut } : null;
+    const ui = data ? { data, busy, open, close, back, query, preview, save, rename, home, playground, signOut } : null;
     function signIn(enroll: boolean) {
         const url = new URL('/auth/workos', location.origin);
         if (enroll) url.searchParams.set('enroll', 'true');
@@ -433,12 +410,34 @@ export default function Plan({
     return (
         <div className="huisie" aria-busy={busy}>
             <Head title={rehearsal ? 'Huisie · Rehearsal' : 'Huisie · Household plan'} />
-            {rehearsal && <div className="rehearsal">Rehearsal · Use fictional figures only</div>}
+            {playground && (
+                <div className="guest-nav">
+                    <a href="/">
+                        <Icon name="back" size={16} /> Chat
+                    </a>
+                    <span>Fictional household</span>
+                    {data && (
+                        <button
+                            type="button"
+                            disabled={busy || !!current}
+                            onClick={() =>
+                                void run(async () => {
+                                    await api('/chat/partner', {});
+                                    await readBoard();
+                                })
+                            }
+                        >
+                            <Icon name="compare" size={16} /> Switch to {data.names[data.slot === 'a' ? 'b' : 'a']}
+                        </button>
+                    )}
+                </div>
+            )}
+            {rehearsal && !playground && <div className="rehearsal">Rehearsal · Use fictional figures only</div>}
             {data && ui ? (
                 <>
                     <header>
                         <div className="bar">
-                            <Wordmark home={home} />
+                            <Wordmark home={home && !playground} />
                             <nav aria-label="Household">
                                 {(['Goals', 'Money', 'Decisions'] as const).map((item) => (
                                     <button
@@ -496,10 +495,12 @@ export default function Plan({
                                 </button>
                                 <button
                                     className="icon-button"
-                                    aria-label="Sign out"
-                                    title="Sign out"
+                                    aria-label={playground ? 'Reset demo' : 'Sign out'}
+                                    title={playground ? 'Reset demo' : 'Sign out'}
                                     disabled={busy}
-                                    onClick={() => signOut(false)}
+                                    onClick={() => {
+                                        if (!playground || confirm('Clear this demo chat and board?')) signOut(false);
+                                    }}
                                 >
                                     <Icon name="leave" />
                                 </button>
@@ -557,9 +558,16 @@ export default function Plan({
                 </>
             ) : (
                 <main className="connect">
-                    <Wordmark home={home} />
+                    <Wordmark home={home && !playground} />
                     {loading ? (
                         <p role="status">Checking your household…</p>
+                    ) : playground ? (
+                        <>
+                            {feedback}
+                            <a className="text-button" href="/">
+                                Return to the demo chat
+                            </a>
+                        </>
                     ) : (
                         <>
                             <h1>Our household plan</h1>

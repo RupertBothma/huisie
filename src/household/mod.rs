@@ -10,6 +10,7 @@ pub mod memory;
 mod partners;
 pub mod pi;
 pub mod planning;
+pub(crate) mod playground;
 pub mod receipts;
 pub mod reminders;
 pub mod telegram;

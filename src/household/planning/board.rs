@@ -100,7 +100,7 @@ async fn snapshot(scope: &Scope) -> Result<Value> {
         .collect();
     Ok(
         json!({"partner":names.actor(scope.actor_id,partners),"slot":if partners[0]==scope.actor_id{"a"}else{"b"},
-            "names":names,"calendar":settings.calendar.is_some(),"telegram":settings.telegram.is_some(),"agent":home::agent(),"available":l.state.available(),
+            "names":names,"calendar":settings.calendar.is_some() || settings.playground.is_some(),"telegram":settings.telegram.is_some(),"agent":home::agent(),"available":l.state.available(),
             "ledger":l,"plan":plan,"planned":planned,"reviews":reviews,"history":history,"expenses":l.expenses,"options":options}),
     )
 }

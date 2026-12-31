@@ -19,7 +19,7 @@ const BOARD: &str = "Open the private board to record or approve changes. Nothin
 const EXPIRED: &str = "That preview expired. Resume a saved option or start a new question.";
 const CLARIFY: &str = "One detail needed · Which one should I check first? Reply with a purchase, an idea or a trip.";
 
-pub(in crate::household) struct Answer {
+pub(crate) struct Answer {
     pub text: String,
     pub chart: Option<Vec<u8>>,
     pub buttons: Vec<Vec<Value>>,
@@ -536,7 +536,7 @@ fn next_week(q: &mut Question, d: &Discussion) -> Option<()> {
     Some(())
 }
 
-pub(in crate::household) async fn answer(
+pub(crate) async fn answer(
     scope: Scope,
     id: i64,
     input: Input,
@@ -646,10 +646,61 @@ pub(in crate::household) async fn participate(
     previous: Option<String>,
     recent: bool,
 ) -> Result<Option<Answer>> {
-    use intake::conversation::Help;
     if !home::agent() || !scope.is_current().await? {
         return Ok(None);
     }
+    let mut evidence = Vec::with_capacity(messages.len());
+    for (actor, input) in messages {
+        evidence.push((actor, intake::read(input).await?));
+    }
+    conversation(scope, id, evidence, previous, recent).await
+}
+
+pub(crate) async fn web(scope: Scope, id: i64, evidence: intake::Evidence, previous: Option<String>) -> Result<Answer> {
+    let text = &evidence.0;
+    if evidence.1.is_none() && evidence.2.is_none() {
+        let command = text.starts_with('/');
+        if command
+            || intake::parse_euros(text).is_some()
+            || valid_date(text)
+            || previous
+                .as_deref()
+                .and_then(discussion)
+                .is_some_and(|d| d.prompt == Prompt::Idea)
+        {
+            let input = if command {
+                Input::Command {
+                    text: evidence.0,
+                    reply_to: None,
+                }
+            } else {
+                Input::Text {
+                    text: evidence.0,
+                    reply_to: 0,
+                }
+            };
+            return Box::pin(answer(scope, id, input, previous, None)).await;
+        }
+    }
+    let reply = Box::pin(conversation(
+        scope,
+        id,
+        vec![(scope.actor_id, evidence)],
+        previous,
+        false,
+    ))
+    .await?;
+    Ok(reply.unwrap_or_else(menu))
+}
+
+async fn conversation(
+    scope: Scope,
+    id: i64,
+    messages: Vec<(i64, intake::Evidence)>,
+    previous: Option<String>,
+    recent: bool,
+) -> Result<Option<Answer>> {
+    use intake::conversation::Help;
     let d = previous.as_deref().and_then(discussion).unwrap_or_default();
     let Some(reading) = intake::conversation::listen(messages, focus(&d), recent).await? else {
         return Ok(None);
@@ -727,7 +778,7 @@ async fn respond(
             } else if !continuing {
                 d = Discussion::default();
             }
-            if l.demo
+            if (l.demo || super::super::playground::enabled())
                 && let Some(title) = &question.name
                 && let Some(trip) = state.cards.iter().find(|c| {
                     c.rule.travel_start.is_some()

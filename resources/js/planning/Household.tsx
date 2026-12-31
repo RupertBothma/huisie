@@ -107,8 +107,8 @@ export function HouseholdSettings({ ui }: { ui: Controls }) {
                     Use a different name for each person.
                 </p>
             )}
-            <BoardShortcut home={ui.home} />
-            {ui.home && (
+            {!ui.playground && <BoardShortcut home={ui.home} />}
+            {ui.home && !ui.playground && (
                 <section>
                     <h3>Privacy & access</h3>
                     <p>You’re signed in as {ui.data.partner} with your WorkOS passkey.</p>
@@ -185,7 +185,11 @@ export function SharedCalendar({ ui }: { ui: Controls }) {
     const [end, setEnd] = useState(today);
     return (
         <Fields busy={ui.busy}>
-            <p>Read only · Shared Google Calendar · Amsterdam time</p>
+            <p>
+                {ui.playground
+                    ? 'Sample events and public Dutch holidays from Google Calendar · Amsterdam time'
+                    : 'Read only · Shared Google Calendar · Amsterdam time'}
+            </p>
             <button className="secondary" onClick={async () => setEvent((await ui.query({ action: 'next' }))?.event)}>
                 <Icon name="calendar" /> Show next event
             </button>

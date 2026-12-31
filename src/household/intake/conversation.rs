@@ -50,7 +50,7 @@ pub(in crate::household) struct Reading {
 }
 
 pub(in crate::household) async fn listen(
-    messages: Vec<(i64, Input)>,
+    messages: Vec<(i64, Evidence)>,
     focus: &str,
     recent: bool,
 ) -> Result<Option<Reading>> {
@@ -59,8 +59,7 @@ pub(in crate::household) async fn listen(
     let mut turns = vec![];
     let mut evidence = vec![];
     let mut photos = vec![];
-    for (index, (actor, input)) in messages.into_iter().enumerate() {
-        let (text, words, image) = read(input).await?;
+    for (index, (actor, (text, words, image))) in messages.into_iter().enumerate() {
         let photo = image.is_some();
         if let Some(image) = image {
             photos.push(image);

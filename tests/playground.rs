@@ -1,0 +1,207 @@
+use app::household::intake::conversation::{ConversationAgent, Help, Moment, Participation};
+use laravel::{Result, ai::Agent, db, testing::prelude::*};
+use serde_json::{Value, json};
+#[path = "support/authkit.rs"]
+#[allow(dead_code)]
+mod authkit;
+
+fn demo(url: &str) -> Application {
+    authkit::configure(app::testing::isolated())
+        .with_envs([
+            ("WORKOS_CLIENT_ID", ""),
+            ("HUISIE_EMAIL_A", ""),
+            ("HUISIE_EMAIL_B", ""),
+            ("HUISIE_DEMO_CLIENT_ID", "client_fixture"),
+            ("APP_KEY", "01234567890123456789012345678901"),
+            ("APP_URL", "https://demo.example.test"),
+            ("DATABASE_URL", url),
+            ("HUISIE_FICTIONAL_DATABASE_URL", url),
+            ("HUISIE_PLAYGROUND", "true"),
+            ("HUISIE_NAME_A", "Jules"),
+            ("HUISIE_NAME_B", "Ari"),
+        ])
+        .create()
+}
+
+async fn open(app: &Application) -> Value {
+    let response = app.get("/").await;
+    response
+        .assert_ok()
+        .assert_inertia()
+        .equals("room.names.a", "Jules")
+        .equals("room.available", 14000)
+        .equals("messages", json!([]));
+    json!({"playground_room":response.session("playground_room").unwrap()})
+}
+async fn send(app: &Application, guest: &Value, message: Value) -> Value {
+    let reply = app.post("/chat").with_session(guest.clone()).json(message).await;
+    reply.assert_ok();
+    reply.json().clone()
+}
+
+#[laravel::test]
+async fn chat_and_board_share_only_this_visitors_data(_app: Application) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
+    app.command("migrate").await.assert_successful();
+    app.scope(async || -> Result<()> {
+        app.post("/api/telegram").await.assert_not_found();
+        app.post("/chat").json(json!({"text":"test"})).await.assert_status(401);
+        let first = open(&app).await;
+        let second = open(&app).await;
+        assert_ne!(first, second);
+        let _model = ConversationAgent::fake()
+            .reply(Participation {
+                moment: Moment::Answer,
+                source: 0,
+                request: Some(Help::SpendingRoom {}),
+            })
+            .reply(Participation {
+                moment: Moment::Suggest,
+                source: 0,
+                request: Some(Help::Idea {
+                    name: "Garden chairs".into(),
+                }),
+            })
+            .prevent_stray_prompts();
+        let money = send(&app, &first, json!({"text":"What do we have left this month?"})).await;
+        assert!(money["text"].as_str().unwrap().contains("€140"), "{money}");
+        let idea = send(&app, &first, json!({"text":"Let's save for garden chairs."})).await;
+        assert_eq!(idea["buttons"][0][0]["callback_data"], "h:save");
+        let action = json!({"button":"h:save","reply_to":idea["id"]});
+        app.post("/chat")
+            .with_session(second.clone())
+            .json(action.clone())
+            .await
+            .assert_status(410);
+        app.post("/chat")
+            .with_session(first.clone())
+            .json(json!({"button":"h:save","reply_to":money["id"]}))
+            .await
+            .assert_status(422);
+        app.post("/chat/partner")
+            .with_session(first.clone())
+            .await
+            .assert_ok()
+            .assert_json_path("slot", "b");
+        let saved = send(&app, &first, action).await;
+        assert_eq!(saved["author"], "Ari");
+        assert!(saved["text"].as_str().unwrap().contains("Added"), "{saved}");
+        let board = app.get("/plan/household").with_session(first.clone()).await;
+        board.assert_ok().assert_json_path("slot", "b");
+        assert!(board.json().to_string().contains("Garden chairs"));
+        let other = app.get("/plan/household").with_session(second.clone()).await;
+        other.assert_ok().assert_json_path("slot", "a");
+        assert!(!other.json().to_string().contains("Garden chairs"));
+        app.get("/")
+            .with_session(second.clone())
+            .await
+            .assert_inertia()
+            .equals("messages", json!([]));
+        app.delete("/plan/session")
+            .with_session(first.clone())
+            .await
+            .assert_ok()
+            .assert_json_path("logout", "/");
+        app.get("/plan/household").with_session(first).await.assert_status(401);
+        app.get("/plan/household")
+            .with_session(second.clone())
+            .await
+            .assert_ok();
+        app.travel(31.minutes());
+        app.get("/plan/household").with_session(second).await.assert_status(401);
+        assert_eq!(db::query!("SELECT count(*) FROM goals").scalar::<i64>().await?, Some(0));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn demo_login_retires_the_guest_without_binding_a_household_account(_app: Application) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
+    app.command("migrate").await.assert_successful();
+    app.scope(async || -> Result<()> {
+        let start = app.get("/auth/workos").await;
+        let redirect = laravel::http::client::reqwest::Url::parse(start.header("location").unwrap())?;
+        assert!(
+            redirect
+                .query_pairs()
+                .any(|(key, value)| key == "redirect_uri" && value == "https://demo.example.test/auth/workos/callback")
+        );
+        let mut guest = open(&app).await;
+        guest["workos_attempt"] = start.session("workos_attempt").unwrap().clone();
+        let state = guest["workos_attempt"]["state"].as_str().unwrap();
+        let auth = app
+            .get(format!("/auth/workos/callback?state={state}&code=other"))
+            .with_session(guest.clone())
+            .await;
+        auth.assert_redirect_to("/")
+            .assert_session_present("demo_workos")
+            .assert_session_missing("workos")
+            .assert_session_missing("playground_room");
+        app.get("/plan/household").with_session(guest).await.assert_status(401);
+        let signed = json!({"demo_workos":auth.session("demo_workos").unwrap()});
+        app.get("/")
+            .with_session(signed.clone())
+            .await
+            .assert_inertia()
+            .equals("room.signedIn", true)
+            .missing("room.email");
+        let logout = app.delete("/plan/session").with_session(signed).await;
+        let url = laravel::http::client::reqwest::Url::parse(logout.json()["logout"].as_str().unwrap())?;
+        assert!(
+            url.query_pairs()
+                .any(|(k, v)| k == "return_to" && v == "https://demo.example.test/")
+        );
+        for code in ["unverified", "impersonated", "mismatch"] {
+            app.get(format!("/auth/workos/callback?state=valid&code={code}"))
+                .with_session(authkit::attempt())
+                .await
+                .assert_redirect_to("/")
+                .assert_session_missing("demo_workos")
+                .assert_session_present("login_error");
+        }
+        app.assert_database_count("workos_accounts", 0).await;
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn chat_reprices_a_trip_and_checks_a_public_calendar(_app: Application) -> Result<()> {
+    use laravel::http::client;
+    let dir = tempfile::tempdir()?;
+    let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
+    app.command("migrate").await.assert_successful();
+    app.scope(async || -> Result<()> {
+        app.travel_to("2026-12-31T11:56:00Z".parse::<laravel::time::Timestamp>()?);
+        let _http=client::fake().with("https://calendar.google.com/calendar/ical/*",
+          "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20270101\nSUMMARY:New Year's Day\nSTATUS:CONFIRMED\nEND:VEVENT\nEND:VCALENDAR").prevent_stray_requests();
+        let guest=open(&app).await;
+        let day=send(&app,&guest,json!({"text":"/dates 2027-01-01"})).await;
+        assert!(day["text"].as_str().unwrap().contains("Family dinner"),"{day}");
+        assert!(day["text"].as_str().unwrap().contains("New Year's Day"),"{day}");
+        let next=send(&app,&guest,json!({"text":"/next"})).await;
+        assert!(next["text"].as_str().unwrap().contains("Family dinner"));
+        let trip=|moment,question,amount|Participation{moment,source:0, request:Some(serde_json::from_value(
+            json!({"plan":{"question":question,"checks":{"uncertain":[],"evidence":[{"field":"amount","text":amount}]}}})).unwrap())};
+        let _ai=ConversationAgent::fake()
+            .reply(trip(Moment::Answer,json!({"ask":"holiday","name":"Porto"}),""))
+            .reply(trip(Moment::Continue,json!({"ask":"follow_up","amount":150000}),"€1,500"))
+            .prevent_stray_prompts();
+        let first = send(&app,&guest,json!({"text":"Could we go to Porto?"})).await;
+        assert!(first["text"].as_str().unwrap().contains("Porto"),"{}",first["text"]);
+        let next=send(&app,&guest,json!({"text":"What if the trip costs €1,500 instead?"})).await;
+        let text=next["text"].as_str().unwrap();
+        assert!(text.contains("Porto") && text.contains("€300 more") && text.contains("25 Jun → 25 Jul"),"{text}");
+        assert!(next["chart"].as_str().unwrap().starts_with("iVBOR"));
+        let preview=json!({"request":{"action":"timeline","reference":next["id"].to_string()}});
+        app.post("/plan/previews").with_session(guest.clone()).json(preview).await
+            .assert_ok().assert_json_path("edit.rule.name","Porto").assert_json_path("comparison.after.schedule.0.amounts.5",37500);
+        for bad in [json!({"text":"    "}),json!({"voice":"oops"}),json!({"photo":"AA=="}),json!({"button":"h:save","text":"please","reply_to":1})]{
+            app.post("/chat").with_session(guest.clone()).json(bad).await.assert_status(422);
+        }
+        Ok(())
+    }).await
+}

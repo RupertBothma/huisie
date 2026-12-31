@@ -1,4 +1,5 @@
 mod google;
+mod guest;
 mod next;
 mod preview;
 
@@ -147,19 +148,23 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
             end: instant(&last.to_string(), "00:00").ok_or_else(unavailable)?,
         });
     }
-    let conflicts = Google::open().await?.travel(&windows).await?;
+    let (conflicts, detail) = if super::playground::enabled() {
+        guest::check(&windows, start, end).await?
+    } else {
+        (Google::open().await?.travel(&windows).await?, String::new())
+    };
     if !scope.is_current().await? {
         return Err(unavailable());
     }
     let Some(first) = conflicts[0] else {
         return Ok(TravelCheck {
-            text: format!("No clash found on the family calendar, {from} to {to}."),
+            text: format!("No clash found on the family calendar, {from} to {to}.{detail}"),
             clash: None,
             alternative: None,
         });
     };
     let clash = local(first)?.date();
-    let mut text = format!("Busy on the family calendar on {clash}.");
+    let mut text = format!("Busy on the family calendar on {clash}.{detail}");
     let alternative = if let Some(i) = conflicts.iter().position(Option::is_none) {
         let offset = (i as i64 * 7).days();
         let range = (

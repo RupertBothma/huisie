@@ -1250,3 +1250,32 @@
 body:has(.huisie dialog[open]) {
     overflow: hidden;
 }
+
+.huisie .guest-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px clamp(14px, 4vw, 48px);
+    background: var(--brand);
+    color: white;
+    font-size: 13px;
+    gap: 10px;
+    a,
+    button {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 5px 0;
+        color: inherit;
+        font-weight: 600;
+        min-height: 32px;
+    }
+    span {
+        color: #dcf4ea;
+    }
+    @media (max-width: 520px) {
+        span {
+            display: none;
+        }
+    }
+}

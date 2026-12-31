@@ -3,14 +3,24 @@ use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
-pub async fn show(session: Session) -> Page {
+pub async fn show(session: Session) -> laravel::Result<Page> {
     let config = laravel::config();
     let settings = config.section::<crate::config::services::Huisie>();
     let home = settings.home.is_some();
-    let configured = settings.authkit.is_some() && (home || settings.telegram.is_some());
+    let playground = settings.playground.is_some();
+    let configured = playground || (settings.authkit.is_some() && (home || settings.telegram.is_some()));
     let login_error = session.pull::<String>("login_error");
     let rehearsal = settings.fictional;
-    inertia::render("Plan", props! {configured, home, rehearsal, login_error}).encrypt_history(true)
+    let remaining = if playground {
+        Some(crate::household::playground::expires().await? - crate::household::wall_now())
+    } else {
+        None
+    };
+    Ok(inertia::render(
+        "Plan",
+        props! {configured, home, rehearsal, login_error, playground, remaining},
+    )
+    .encrypt_history(true))
 }
 
 pub mod logins {

@@ -1,9 +1,17 @@
 use laravel::prelude::*;
 
-use crate::http::handlers::plans;
+use crate::http::handlers::{chat, plans};
 use laravel::http::middleware::{LimitBody, Throttle};
 
 pub fn routes(route: &mut Router) {
+    route.get("/", chat::show);
+    route
+        .post("/chat", chat::store)
+        .middleware(LimitBody::bytes(1_350_000))
+        .middleware(Throttle::per_minute(25));
+    route
+        .post("/chat/partner", chat::partner::update)
+        .middleware(Throttle::per_minute(20));
     route.get("/plan", plans::show);
     route
         .get("/auth/workos", plans::logins::create)

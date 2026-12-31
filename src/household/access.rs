@@ -63,7 +63,11 @@ pub fn begin(session: &Session, enroll: bool, target: Option<String>) -> Result<
 
 fn failed(session: &Session, message: &str) -> String {
     session.flash("login_error", message);
-    "/plan".into()
+    if super::playground::enabled() {
+        "/".into()
+    } else {
+        "/plan".into()
+    }
 }
 
 async fn generation(slot: i64) -> Result<i64> {
@@ -113,11 +117,12 @@ impl AuthKit {
     }
 
     async fn logout(&self, sealed: &str) -> String {
+        let path = if super::playground::enabled() { "/" } else { "/plan" };
         self.client
             .session(sealed, &self.password)
-            .logout_url(Some(&format!("{}/plan", self.origin)))
+            .logout_url(Some(&format!("{}{path}", self.origin)))
             .await
-            .unwrap_or_else(|_| "/plan".into())
+            .unwrap_or_else(|_| path.into())
     }
 }
 
@@ -215,11 +220,24 @@ pub async fn complete(
             return Ok(failed(session, UNAVAILABLE));
         }
     };
+    if let Some(rooms) = &settings.playground {
+        rooms.leave(session);
+    }
     session.invalidate()?;
     let passkey = reply.authentication_method == Some(AuthenticateResponseAuthenticationMethod::Passkey)
         && reply.impersonator.is_none();
     let sealed = kit.seal(reply)?;
     let verified = kit.client.session(&sealed, &kit.password).authenticate().await;
+    if settings.playground.is_some() {
+        if !verified.authenticated
+            || verified.impersonator.is_some()
+            || !verified.user.as_ref().is_some_and(|user| user.email_verified)
+        {
+            return Ok(failed(session, "Verify your email in WorkOS or try the guest demo."));
+        }
+        session.put("demo_workos", sealed);
+        return Ok("/".into());
+    }
     let Some((slot, user)) = kit.account(&verified).filter(|_| passkey) else {
         failed(session, DENIED);
         return Ok(kit.logout(&sealed).await);
@@ -263,6 +281,9 @@ pub async fn complete(
 pub async fn partner(session: &Session) -> Result<Scope> {
     let config = laravel::config();
     let settings = config.section::<Huisie>();
+    if settings.playground.is_some() {
+        return super::playground::partner(session).await;
+    }
     let (Some(kit), Some(mut id)) = (&settings.authkit, session.get::<Identity>("workos")) else {
         laravel::abort!(401);
     };
@@ -332,6 +353,17 @@ pub async fn partner(session: &Session) -> Result<Scope> {
 }
 
 pub async fn sign_out(session: &Session, everywhere: bool) -> Result<String> {
+    let config = laravel::config();
+    let settings = config.section::<Huisie>();
+    if let Some(rooms) = &settings.playground {
+        rooms.leave(session);
+        let sealed = session.pull::<String>("demo_workos");
+        session.invalidate()?;
+        return Ok(match (&settings.authkit, sealed) {
+            (Some(kit), Some(token)) => kit.logout(&token).await,
+            _ => "/".into(),
+        });
+    }
     if everywhere {
         if !home::enabled() {
             laravel::abort!(404)
