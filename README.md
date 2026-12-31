@@ -1,8 +1,16 @@
 # Huisie
 
-**Can we go to Porto in May and still get the car in June?**
+**A home assistant you can message in your Telegram group.**
 
-Huisie helps couples turn a Telegram conversation into a shared plan. Either partner can ask a question by text or voice, try another price and see which goal would move. They decide together before the plan changes.
+My wife and I wanted to [ask everyday questions](https://x.com/Rupert_Bothma/status/2138686716823457796) about our shared calendar, finances and goals in the same chat where we make plans. Either of us can send Huisie a text or voice note.
+
+| Ask in the group | What Huisie does |
+| --- | --- |
+| “Are we free on Friday?” | Checks our shared **Google Calendar** for clashes. |
+| “How much have we got left to spend this month?” | Shows what we’ve spent, what we’ve set aside and what’s left in our **budget**. |
+| “How are our savings goals coming along?” | Shows what we’ve saved toward each **goal**, the next contribution and the projected finish date. |
+
+We can try a new priority on the [shared Kanban board](https://rupertbothma.github.io/huisie/#board) and see which dates would change. Both partners must approve the same plan before it takes effect.
 
 **[Try the interactive demo](https://rupertbothma.github.io/huisie/)** · **[Watch the 57-second film](https://rupertbothma.github.io/huisie/#watch)** · [Follow all seven journeys](docs/demo/README.md) · [Hack-mas on X](https://x.com/Rupert_Bothma/status/2138678192193830986)
 
@@ -10,19 +18,19 @@ Huisie helps couples turn a Telegram conversation into a shared plan. Either par
 
 ## Three languages, one Telegram group
 
-We speak **Afrikaans, English and Dutch** at home. When an idea strikes, either of us can send a voice note in whichever language comes first, even if we switch halfway through.
+We speak **Afrikaans, English and Dutch** at home. Either of us can share an idea as soon as it comes to mind, even if we switch languages halfway through.
 
 > **Example voice note**<br>
-> “Wat van Porto in Mei? Say it costs €1,500. Kunnen we dan in juni nog een auto kopen?”<br>
-> *What about Porto in May? Say it costs €1,500. Can we still buy a car in June?*
+> “Ek wil Vrydag vriende oornooi. How about 7 pm? Zijn we dan vrij?”<br>
+> *I’d like to have friends over on Friday. How about 7 pm? Are we free then?*
 
-[Deepgram](https://developers.deepgram.com/docs/multilingual-code-switching) transcribes all three languages in one voice note. Huisie checks the saved trip dates against Google Calendar and shows when we could afford the car. [Bilingual families can skip the mental translation too.](https://x.com/Rupert_Bothma/status/2138683921428623798)
+[Deepgram](https://developers.deepgram.com/docs/multilingual-code-switching) transcribes all three languages in one voice note. Huisie checks Friday evening against our shared calendar and replies in the group. [Bilingual families can skip the mental translation too.](https://x.com/Rupert_Bothma/status/2138683921428623798)
 
 ## Try it in under a minute
 
-1. [Open Pip and Mo’s chat](https://rupertbothma.github.io/huisie/#chat) and choose **Ask about €1,500**. Mo only changes the price. Huisie remembers Porto, the dates and the €300 deposit.
-2. Choose **Explore the timeline**. Between January and April, €75 per payday moves from the car fund to the trip. The car moves from **25 June to 25 July**. Their €100 cushion holds.
-3. [Open the board](https://rupertbothma.github.io/huisie/#board) and save both quotes on one card. [Change the funding order](https://rupertbothma.github.io/huisie/#goals) after one partner approves to see why the second vote matters.
+1. [Check the calendar](https://rupertbothma.github.io/huisie/#chat). Spot the clash on **9 May**, then choose **Ask about €1,500**. Huisie remembers the dates and deposit.
+2. [Check a purchase](https://rupertbothma.github.io/huisie/#money). Compare **€130** headphones with **€80**. The first pair fits the monthly budget but would leave cash €30 below the household minimum.
+3. [Reorder savings goals](https://rupertbothma.github.io/huisie/#goals). Choose **Approve as Pip**, then **Home first**. Check the new dates and see why both partners have to vote again.
 
 The public walkthrough uses fictional figures, replayed Telegram replies and simulated votes. It needs no account. The separate household app runs on a Fly.io Sprite and uses WorkOS passkeys. The demo has no access to the private group or calendar.
 
