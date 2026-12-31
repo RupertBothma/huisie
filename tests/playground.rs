@@ -218,6 +218,14 @@ async fn chat_reprices_a_trip_and_checks_a_public_calendar(_app: Application) ->
             .prevent_stray_prompts();
         let first = send(&app,&guest,json!({"text":"Could we go to Porto?"})).await;
         assert!(first["text"].as_str().unwrap().contains("Porto"),"{}",first["text"]);
+        for ask in ["Are we free on Friday?", "Zijn we vrijdag vrij?", "Is ons Vrydag besig?"] {
+            let reply=send(&app,&guest,json!({"text":ask})).await;
+            assert_eq!(reply["text"],day["text"],"{ask}");
+        }
+        let tomorrow=send(&app,&guest,json!({"text":"Are we busy tomorrow?"})).await;
+        assert_eq!(tomorrow["text"],day["text"]);
+        let other=send(&app,&guest,json!({"text":"Are we free on Saturday?"})).await;
+        assert!(other["text"].as_str().unwrap().contains("Saturday 2 Jan looks clear"));
         let next=send(&app,&guest,json!({"text":"What if the trip costs €1,500 instead?"})).await;
         let text=next["text"].as_str().unwrap();
         assert!(text.contains("Porto") && text.contains("€300 more") && text.contains("25 Jun → 25 Jul"),"{text}");

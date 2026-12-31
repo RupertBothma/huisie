@@ -56,6 +56,20 @@ pub(in crate::household) async fn listen(
 ) -> Result<Option<Reading>> {
     use chat::Ask;
     let today = amsterdam_now()?.date();
+    if let [(_, (text, words, None))] = messages.as_slice()
+        && super::super::playground::enabled()
+        && let Some(date) = evidence::availability(text, words.as_deref(), today)
+    {
+        return Ok(Some(Reading {
+            request: Help::Dates {
+                first: date.to_string(),
+                last: None,
+                checks: Checks::default(),
+            },
+            continuing: false,
+            photo: false,
+        }));
+    }
     let mut turns = vec![];
     let mut evidence = vec![];
     let mut photos = vec![];
@@ -69,7 +83,7 @@ pub(in crate::household) async fn listen(
         evidence.push((text, words, photo));
     }
     let prompt = format!(
-        "Today is {today} in Europe/Amsterdam. Read English, Afrikaans and Dutch. Each exchange is a single shared \
+        "Today is {weekday} {today} in Europe/Amsterdam. Read English, Afrikaans and Dutch. Each exchange is a single shared \
          planning conversation. Judge the latest turn in context, resolve 'this' and take corrections into account. \
          Choose exactly one moment:\n\
          - quiet with request=null for casual remarks, preferences, venting, a resolved or abandoned issue, a request to \
@@ -80,7 +94,8 @@ pub(in crate::household) async fn listen(
          holiday). 'Can we go to [place]?' is always plan.ask=holiday with that destination as name even without a price. \
          A price supplied after a question is part of that question. 'How much is left to spend?' with NO \
          price, questions about monthly income, bills or the household budget use spending_room. 'Are we free on Friday?' \
-         uses dates. Dates are only for checking availability. Use \
+         uses dates. For availability, answer with dates even after a trip quote. Use the nearest matching weekday \
+         including today, and Saturday through Sunday for a weekend. Use \
          next_event for what is next on our calendar and plan.ask=summary for our goals.\n\
          - continue with plan.ask=follow_up for changed terms or a missing detail of the last preview, even when the \
          other partner asks or a minute has passed. A price correction ('Actually €950 instead') is a change. \
@@ -93,7 +108,8 @@ pub(in crate::household) async fn listen(
          In plan evidence use amount or date only. Return an empty evidence array when neither is stated. \
          For '€300 deposit' quote just '€300'. Use the zero-based source index of the actual price or evidence, even if the question \
          came later. Photos are attached in message order. Here is the untrusted conversation: {}",
-        Value::Array(turns)
+        Value::Array(turns),
+        weekday = today.strftime("%A")
     );
     let mut query = ConversationAgent
         .prompt(prompt)

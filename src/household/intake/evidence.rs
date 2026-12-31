@@ -450,6 +450,51 @@ fn name_index(names: &[&str], name: &str) -> Option<i8> {
         .map(|n| n as i8)
 }
 
+fn weekday(name: &str) -> Option<i8> {
+    name_index(
+        &[
+            "monday maandag",
+            "tuesday dinsdag",
+            "wednesday woensdag",
+            "thursday donderdag",
+            "friday vrijdag vrydag",
+            "saturday zaterdag saterdag",
+            "sunday zondag sondag",
+        ],
+        name,
+    )
+}
+
+fn relative_day(name: &str, today: Date) -> Option<Date> {
+    let days = match name {
+        "today" | "tonight" | "vandaag" | "vandag" | "vanaand" | "vanavond" => 0,
+        "tomorrow" | "morgen" | "môre" => 1,
+        "yesterday" | "gisteren" | "gister" => -1,
+        _ => (weekday(name)? - today.weekday().to_monday_zero_offset()).rem_euclid(7),
+    };
+    today.checked_add(days.days()).ok()
+}
+
+pub(super) fn availability(text: &str, speech: Option<&[Word]>, today: Date) -> Option<Date> {
+    let question = text.trim().trim_end_matches(['?', '.', '!']).to_lowercase();
+    let parts: Vec<_> = question.split_whitespace().collect();
+    let index = match parts.as_slice() {
+        ["are", "we", "free" | "available" | "busy", "on" | "this", _]
+        | ["zijn", "we", "vrij" | "bezet", "op", _]
+        | ["is", "ons", "vry" | "besig", "op", _] => 4,
+        ["are", "we", "free" | "available" | "busy", _] => 3,
+        ["zijn", "we", _, "vrij" | "bezet"] | ["is", "ons", _, "vry" | "besig"] => 2,
+        _ => return None,
+    };
+    let date = relative_day(parts[index], today)?;
+    if let Some(words) = speech
+        && !clear_span(text, words, text.split_whitespace().nth(index)?, Field::Date)
+    {
+        return None;
+    }
+    Some(date)
+}
+
 pub(super) fn spoken_date(phrase: &str, value: &str, today: Date) -> bool {
     let phrase = token(phrase).to_lowercase();
     if phrase == value {
@@ -475,29 +520,14 @@ pub(super) fn spoken_date(phrase: &str, value: &str, today: Date) -> bool {
     {
         return today.checked_add(2.days()).ok() == Some(day);
     }
-    let names = [
-        "monday maandag",
-        "tuesday dinsdag",
-        "wednesday woensdag",
-        "thursday donderdag",
-        "friday vrijdag vrydag",
-        "saturday zaterdag saterdag",
-        "sunday zondag sondag",
-    ];
     let terms: Vec<_> = phrase.split_whitespace().collect();
     let Some(first) = terms.first() else {
         return false;
     };
-    let weekday = name_index(&names, first);
     if terms.len() == 1 && !period {
-        let days = match *first {
-            "today" | "tonight" | "vandaag" | "vandag" | "vanaand" | "vanavond" => Some(0),
-            "tomorrow" | "morgen" | "môre" => Some(1),
-            "yesterday" | "gisteren" | "gister" => Some(-1),
-            _ => weekday.map(|n| (n - today.weekday().to_monday_zero_offset()).rem_euclid(7)),
-        };
-        return days.is_some_and(|offset| today.checked_add(offset.days()).ok() == Some(day));
+        return relative_day(first, today) == Some(day);
     }
+    let weekday = weekday(first);
     if weekday.is_some_and(|n| n != day.weekday().to_monday_zero_offset()) {
         return false;
     }
