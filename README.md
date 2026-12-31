@@ -1,19 +1,33 @@
-<h1 align="center">
-  <img src="docs/huisie.jpg" alt="Huisie" width="100%">
-</h1>
+# Huisie
 
-<p align="center">
-  <strong>An AI agent for couples, right in Telegram.</strong><br>
-  Capture ideas, update Google Calendar and make a savings plan together.
-</p>
+**Can we go to Porto in May and still get the car in June?**
 
-<p align="center">
-  <a href="#friday-dinner-for-six">Example chat</a> ·
-  <a href="#try-it-locally">Run locally</a> ·
-  <a href="#connect-your-own-bot">Bot setup</a>
-</p>
+Huisie helps couples turn a Telegram conversation into a shared plan. Either partner can ask a question by text or voice, try another price and see which goal would move. They decide together before the plan changes.
 
-*Huisie* means “little house” in Afrikaans. You host the bot for one private Telegram group with just you and your partner. Reply to Huisie with a message, a voice note or a receipt photo. Either of you can pick up a plan the other started.
+**[Try the interactive demo](https://rupertbothma.github.io/huisie/)** · **[Watch the 57-second film](https://rupertbothma.github.io/huisie/#watch)** · [Follow all seven journeys](docs/demo/README.md) · [Hack-mas on X](https://x.com/Rupert_Bothma/status/2138678192193830986)
+
+[![After dinner. Two cats, one trip to Porto and a car in June. Play the 57-second Huisie film.](demo/public/media/huisie.jpg)](https://rupertbothma.github.io/huisie/#watch)
+
+## Try it in under a minute
+
+1. [Open Pip and Mo’s chat](https://rupertbothma.github.io/huisie/#chat) and choose **Ask about €1,500**. Mo only changes the price. Huisie remembers Porto, the dates and the €300 deposit.
+2. Choose **Explore the timeline**. Between January and April, €75 per payday moves from the car fund to the trip. The car moves from **25 June to 25 July**. Their €100 cushion holds.
+3. [Open the board](https://rupertbothma.github.io/huisie/#board) and save both quotes on one card. [Change the funding order](https://rupertbothma.github.io/huisie/#goals) after one partner approves to see why the second vote matters.
+
+The public walkthrough uses fictional figures, replayed Telegram replies and simulated votes. It needs no account. The separate household app runs on a Fly.io Sprite and uses WorkOS passkeys. The demo has no access to the private group or calendar.
+
+| [The follow-up · 34s](https://rupertbothma.github.io/huisie/#telegram) | [The headphones · 25s](https://rupertbothma.github.io/huisie/#purchase) | [When costs rise · 30s](https://rupertbothma.github.io/huisie/#priorities) |
+| --- | --- | --- |
+| [![Telegram and the calendar](demo/public/media/telegram.jpg)](https://rupertbothma.github.io/huisie/#telegram) | [![Can they afford €130 headphones?](demo/public/media/purchase.jpg)](https://rupertbothma.github.io/huisie/#purchase) | [![Savings priorities](demo/public/media/priorities.jpg)](https://rupertbothma.github.io/huisie/#priorities) |
+| A new price in the same conversation | Two different limits on a purchase | An extra €150 a month and a joint decision |
+
+[Read the Telegram exchange and inspect the charts](docs/demo/README.md#two-messages-in-telegram) · [Run locally](#try-it-locally) · [Connect a test bot](#connect-your-own-bot)
+
+## How it works
+
+*Huisie* means “little house” in Afrikaans. One private group connects two partners to the agent. **Deepgram** transcribes voice notes and **OpenAI** interprets the conversation through Fly.io Sprites connectors. Rust does the arithmetic in euro cents. A changing price can move a date, but a question alone can’t move money.
+
+The private household checks a shared Google Calendar for conflicts. The separate rehearsal below uses fictional records and a disposable calendar to exercise calendar writes, reminders and recovery.
 
 ## Friday dinner for six
 
