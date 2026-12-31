@@ -126,20 +126,20 @@ def serve():
 
 
 def main(action):
-    require(action in ("init", "restore", "serve", "migrate", "backup", "check"), "Unknown private board command.")
+    require(action in ("init", "seed", "restore", "serve", "migrate", "backup", "check"), "Unknown private board command.")
     if action == "serve" and os.environ.get("HUISIE_WAIT_FOR_RESTORE") == "true":
         for _ in range(600):
             if MARK.exists():
                 break
             time.sleep(1)
-    create = initialize_storage(action)
+    create = initialize_storage("init" if action == "seed" else action)
     if action == "backup":
         return backup()
     if credential := os.environ.pop("HUISIE_CALENDAR_JSON", ""):
         with tempfile.NamedTemporaryFile(delete=False) as file:
             file.write(base64.b64decode(credential, validate=True))
         os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = file.name
-    if action in ("init", "restore", "serve", "migrate"):
+    if action in ("init", "seed", "restore", "serve", "migrate"):
         check("migrate", "--force")
         verify(DB)
     if action == "check":
@@ -147,6 +147,8 @@ def main(action):
         print("Household database and configured provider access verified.")
         return
     check("huisie:check")
+    if action == "seed":
+        return backup()
     if create:
         MARK.write_text(os.environ["HUISIE_INSTALL_ID"])
     if action == "serve":

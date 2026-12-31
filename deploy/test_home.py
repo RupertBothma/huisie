@@ -15,6 +15,7 @@ import home_service as service
 import home_sprite as hs
 import huisie as fly
 import host
+import setup_home as setup
 
 
 class PrivateBoard(unittest.TestCase):
@@ -90,8 +91,7 @@ class PrivateBoard(unittest.TestCase):
         c.write_private(private / "calendar.json",{})
         c.write_private(private / "household.sqlite",{})
         update = dict(home.workos(), HUISIE_INSTALL_ID="unique")
-        with mock.patch.multiple(service,ROOT=home.PRIVATE,DATA=private,DB=private/"household.sqlite",
-                                 KEY=private/"calendar.json",SETTINGS=settings,verify=mock.Mock()), \
+        with mock.patch.multiple(service,ROOT=home.PRIVATE,DATA=private,verify=mock.Mock()), \
                 mock.patch.dict(os.environ, {"SPRITE_NAME":"huisie"}), mock.patch.object(Path,"cwd",return_value=release), \
                 mock.patch.object(service.sys,"stdin") as stream, mock.patch.object(service.subprocess,"run") as run:
             for change in (dict(HUISIE_INSTALL_ID="bad"), dict(APP_URL="https://wrong.test")):
@@ -112,7 +112,7 @@ class PrivateBoard(unittest.TestCase):
             self.assertNotIn("HUISIE_KEY_A_SHA256",result)
             self.assertNotIn("HUISIE_KEY_B_SHA256",result)
             with self.assertRaises(SystemExit):
-                service.configure(release,dict(update,WORKOS_CLIENT_ID="client_wrong"))
+                service.configure(release,private,dict(update,WORKOS_CLIENT_ID="client_wrong"))
 
     def test_rehearsal_credentials_are_rejected(self):
         test = {"account": {"client_email": "test@example.com"}, "GOOGLE_CALENDAR_ID": "test"}
@@ -271,21 +271,148 @@ class PrivateBoard(unittest.TestCase):
         private = home.PRIVATE / "private"
         env = dict(SPRITE_NAME="huisie",APP_URL="https://huisie-abc.sprites.app",account={"test":1})
         data = json.dumps(env).encode()+b"\nsnapshot"
-        with mock.patch.multiple(service,DATA=private,DB=private/"household.sqlite",KEY=private/"calendar.json",
-                                 SETTINGS=private/"settings.json",verify=mock.Mock()), \
+        with mock.patch.object(service, "verify"), \
                 mock.patch.dict(os.environ, {"SPRITE_NAME":"huisie-demo","HUISIE_DEMO_BOT_ADMIN":"true"}):
             with self.assertRaises(SystemExit):
-                service.install(io.BytesIO(data))
+                service.install(io.BytesIO(data), private)
             os.environ["SPRITE_NAME"]="huisie"
-            service.install(io.BytesIO(data))
-            service.verify.assert_called_once_with(service.DB,clean=True)
+            service.install(io.BytesIO(data), private)
+            service.verify.assert_called_once_with(private / "household.sqlite", clean=True)
             with self.assertRaises(SystemExit):
-                service.install(io.BytesIO(data))
-            self.assertEqual(service.DB.read_bytes(),b"snapshot")
-            service.configure(home.PRIVATE)
+                service.install(io.BytesIO(data), private)
+            self.assertEqual((private / "household.sqlite").read_bytes(),b"snapshot")
+            service.configure(home.PRIVATE, private)
             self.assertNotIn("HUISIE_DEMO_BOT_ADMIN",os.environ)
             self.assertEqual(os.environ["APP_ENV"],"production")
             self.assertEqual(os.environ["SESSION_SECURE_COOKIE"],"true")
-            service.KEY.chmod(0o644)
+            (private / "calendar.json").chmod(0o644)
             with self.assertRaises(SystemExit):
-                service.configure(home.PRIVATE)
+                service.configure(home.PRIVATE, private)
+
+    def test_failed_calendar_check_leaves_first_install_retryable(self):
+        private = home.PRIVATE / "private"
+        release = home.PRIVATE / "releases" / ("b" * 40)
+        env = dict(SPRITE_NAME="fixture", APP_URL="https://fixture.sprites.app", account={})
+        data = json.dumps(env).encode() + b"\nsnapshot"
+        with mock.patch.multiple(service, ROOT=home.PRIVATE, DATA=private, verify=mock.Mock()), \
+                mock.patch.dict(os.environ, {"SPRITE_NAME": "fixture"}), mock.patch.object(Path, "cwd", return_value=release), \
+                mock.patch.object(service.sys, "stdin") as stream, mock.patch.object(service.subprocess, "run") as run:
+            stream.buffer = io.BytesIO(data)
+            run.side_effect = [mock.Mock(returncode=0), mock.Mock(returncode=1, stdout=b"Google Calendar", stderr=b"")]
+            with self.assertRaisesRegex(SystemExit, "Google Calendar"):
+                service.main(["install"])
+            self.assertFalse(private.exists())
+            self.assertFalse(list(home.PRIVATE.glob("tmp*")))
+            stream.buffer = io.BytesIO(data)
+            run.side_effect = None
+            run.return_value.returncode = 0
+            service.main(["install"])
+            self.assertEqual((private / "household.sqlite").read_bytes(), b"snapshot")
+            with self.assertRaisesRegex(SystemExit, "existing installation"):
+                service.main(["install"])
+
+    def test_setup_preview_and_non_interactive_runs_touch_no_accounts(self):
+        with mock.patch.object(setup.sys, "argv", ["setup_home.py", "--plan"]), \
+                mock.patch.object(setup.sys, "stdout", new=io.StringIO()) as out, \
+                mock.patch.object(setup, "prepare") as prepare, mock.patch.object(c, "read_private") as read, \
+                mock.patch.object(fly, "revision") as revision, mock.patch.object(home, "run") as run:
+            setup.main()
+            self.assertIn("fictional", out.getvalue())
+            self.assertNotIn("@example.test", out.getvalue())
+            setup.sys.argv.pop()
+            with self.assertRaisesRegex(c.Stop, "private terminal"):
+                setup.main()
+            for operation in (prepare, read, revision, run):
+                operation.assert_not_called()
+
+    def test_setup_preserves_existing_household_and_pins_resumes(self):
+        with mock.patch.object(home, "run") as run:
+            with self.assertRaisesRegex(c.Stop, "Existing household"):
+                setup.prepare("old")
+            c.write_private(home.PRIVATE / "setup.json", dict(revision="old", label="setup:label"))
+            with self.assertRaisesRegex(c.Stop, "original setup commit"):
+                setup.prepare("new")
+            run.assert_not_called()
+
+    def test_setup_needs_cost_approval_and_never_adopts_another_sprite(self):
+        name, label = host.name(), "setup:fixture"
+        info = dict(name=name, id="one", url="https://fixture.sprites.app",
+                    labels=["app:huisie", "env:home"], url_settings={"auth": "sprite"})
+        with mock.patch.multiple(fly, ORG="elsewhere", NAME="huisie-demo", query=mock.DEFAULT, execute=mock.DEFAULT), \
+                mock.patch.object(home, "run") as run, mock.patch("builtins.input", return_value=""):
+            run.side_effect = [b"account", b""]
+            with self.assertRaisesRegex(c.Stop, "Paused"):
+                setup.bind(label)
+            self.assertEqual(run.call_count, 2)
+            fly.query.assert_not_called()
+            run.side_effect = [b"account", name.encode()]
+            fly.query.return_value = info
+            with self.assertRaisesRegex(c.Stop, "different setup"):
+                setup.bind(label)
+            self.assertFalse((home.PRIVATE / "sprite.json").exists())
+            fly.execute.assert_not_called()
+            info["labels"].append(label)
+            run.side_effect = [b"account", name.encode()]
+            http = dict(endpoint=dict(port=8080, protocol="http"))
+            fly.query.side_effect = [info, dict(services=dict(http=http)), info, dict(info, id="other")]
+            self.assertEqual(setup.bind(label), info["url"])
+            self.assertEqual((fly.ORG, fly.NAME), ("personal", name))
+            self.assertEqual(c.read_private(home.PRIVATE / "sprite.json")["id"], "one")
+            with self.assertRaisesRegex(c.Stop, "binding"):
+                setup.bind(label)
+            fly.execute.assert_called_once()
+
+    def test_setup_never_transfers_to_a_bot_with_another_webhook(self):
+        with mock.patch.object(setup, "approve"), mock.patch.object(c, "telegram", return_value=dict(url="another")), \
+                mock.patch.object(hs, "provision", return_value=dict(TELEGRAM_BOT_TOKEN="123:fixture")), \
+                mock.patch.object(hs, "stage") as stage, mock.patch.object(hs, "install") as install:
+            with self.assertRaisesRegex(c.Stop, "webhook"):
+                setup.provision("https://fixture.sprites.app", "sha")
+            stage.assert_not_called()
+            install.assert_not_called()
+
+    def test_setup_retries_with_an_empty_seed_without_restaging_or_reading_a_volume(self):
+        url = "https://fixture.sprites.app"
+        env = dict(TELEGRAM_BOT_TOKEN="123:fixture", TELEGRAM_CHAT_ID="-9")
+        bot_checks = [dict(url=""), dict(status="administrator")]
+        with mock.patch.object(setup, "approve"), mock.patch.object(c, "telegram", side_effect=bot_checks * 2), \
+                mock.patch.object(c, "private_group"), mock.patch.object(hs, "provision", return_value=env), \
+                mock.patch.object(hs, "stage") as stage, mock.patch.object(home, "launch") as launch, \
+                mock.patch.object(home, "save_backup", return_value="verified.age"), \
+                mock.patch.object(hs, "install", side_effect=[c.Stop("provider"), None]) as install:
+            with self.assertRaisesRegex(c.Stop, "provider"):
+                setup.provision(url, "sha")
+            setup.provision(url, "sha")
+            stage.assert_called_once_with()
+            self.assertEqual(launch.call_args_list, [mock.call("seed")] * 2)
+            self.assertEqual(install.call_args_list, [mock.call(env, "verified.age")] * 2)
+
+    def test_seed_only_emits_the_encrypted_backup_after_checks(self):
+        with mock.patch.object(runtime, "initialize_storage", return_value=True) as storage, \
+                mock.patch.object(runtime, "check") as check, mock.patch.object(runtime, "verify"), \
+                mock.patch.object(runtime, "backup") as encrypted, mock.patch("builtins.print") as output:
+            runtime.main("seed")
+            storage.assert_called_once_with("init")
+            self.assertEqual(check.call_args_list, [mock.call("migrate", "--force"), mock.call("huisie:check")])
+            encrypted.assert_called_once_with()
+            output.assert_not_called()
+
+    def test_setup_pauses_before_publication_and_closes_access_if_attach_fails(self):
+        url = "https://fixture.sprites.app"
+        pending = home.PRIVATE / "setup.json"
+        c.write_private(pending, {})
+        c.write_private(home.PRIVATE / "hosted.json", dict(sprite=url))
+        with mock.patch.object(hs, "operate") as operate, mock.patch.object(fly, "set_auth") as auth, \
+                mock.patch("builtins.input", side_effect=["", "live", "live"]):
+            with self.assertRaisesRegex(c.Stop, "Paused"):
+                setup.activate(url)
+            self.assertEqual(operate.call_args_list, [mock.call("start"), mock.call("check")])
+            operate.side_effect = [None, None, None, c.Stop("menu")]
+            with self.assertRaisesRegex(c.Stop, "menu"):
+                setup.activate(url)
+            auth.assert_called_once_with("sprite")
+            self.assertTrue(pending.exists())
+            operate.side_effect = None
+            setup.activate(url)
+            self.assertEqual(operate.call_args_list[-2:], [mock.call("publish"), mock.call("attach")])
+            self.assertFalse(pending.exists())

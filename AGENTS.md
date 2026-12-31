@@ -1,5 +1,7 @@
 # Laravel for Rust Application
 
+For a request to set up or self-host a household, start with [SETUP.md](SETUP.md). The agent can run `python3 -B deploy/setup_home.py --plan`. Leave the interactive setup, credentials and provider approvals to the owner in a private terminal.
+
 This is a full-stack Laravel for Rust application with an Inertia + React + TypeScript + Tailwind frontend.
 
 ## Project Layout

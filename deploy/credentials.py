@@ -140,7 +140,7 @@ def discover(bot, interactive=False, *, home=False):
             "Check the bot identity and enable Group Privacy with BotFather.")
     require(telegram(bot, "getWebhookInfo").get("url") == "", "Use a dedicated bot without a webhook.")
     if interactive:
-        print("In your private group with only the two partners and the bot (regular member by default):")
+        print("In your private group with only the two partners and the bot:")
         print(f"Partner A sends /start@{user}\nPartner B sends /partner@{user}")
         input("Press Return after both commands have been sent. ")
     # No offset, negative offset, or filtering. Keep all pending updates for the webhook.

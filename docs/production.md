@@ -1,5 +1,7 @@
 # Huisie Home 1.0
 
+**New household?** [Set up Huisie with your agent](../SETUP.md). The guided installer creates a separate Sprite and an empty household. Return here for your first plan, backups and updates.
+
 Use a separate installation and dedicated accounts for your household. The examples below use Amsterdam time and euros. Keep rehearsal credentials, clocks and databases separate. Check your host’s available regions before adding personal data.
 
 ## Your first plan
@@ -96,12 +98,12 @@ Each partner slot is pinned to the WorkOS user ID and client after the first suc
 
 ## Operate the household Sprite
 
-These commands maintain an **already provisioned** Sprite. For a fresh test, start with the [local installation](#local-installation-on-a-mac) or the [fictional rehearsal](deployment.md). The operator checks both the name and a private binding. The example uses the Fly personal organisation and a Sprite named `huisie`. A matching name alone cannot select a Sprite.
+These commands maintain an **already provisioned** Sprite. For a fresh test, start with the [local installation](#local-installation-on-a-mac) or the [fictional rehearsal](deployment.md). Use the exact `export` line printed by [setup](../SETUP.md). The example below derives the household's generated name locally. For an older installation named `huisie`, use `export ORG=personal SPRITE=huisie` instead. A matching name alone cannot select a Sprite.
 
 Use the operator Mac with the existing Fly login, Docker image and protected `~/.config/huisie/production/` directory. The private `sprite.json` binds the expected ID, organization, name and HTTPS origin. The operator requires labels `app:huisie` and `env:home`. The two services use the same release and persistent database. Keep the hosted marker in place to prevent a second active board.
 
 ```sh
-export ORG=personal SPRITE=huisie
+export ORG=personal SPRITE="$(python3 -B deploy/host.py name)"
 python3 -B deploy/home_sprite.py check
 python3 -B deploy/home_sprite.py backup
 ```
@@ -111,7 +113,7 @@ python3 -B deploy/home_sprite.py backup
 For an update, pause edits and use a clean, reviewed commit. Stage once per commit. Stop on any failure. The operator verifies the private database and provider access before publishing and checks both service revisions. The webhook stays registered across updates. Avoid sending commands during maintenance.
 
 ```sh
-export ORG=personal SPRITE=huisie
+export ORG=personal SPRITE="$(python3 -B deploy/host.py name)"
 docker buildx build --platform linux/amd64 --load -f deploy/Dockerfile --build-arg REVISION=$(git rev-parse HEAD) -t huisie-1:home .
 python3 -B deploy/home_sprite.py workos
 python3 -B deploy/home_sprite.py stage

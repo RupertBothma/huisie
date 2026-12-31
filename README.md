@@ -14,6 +14,16 @@ We can try a new priority on the [shared Kanban board](https://rupertbothma.gith
 
 **[Try the interactive demo](https://rupertbothma.github.io/huisie/)** · **[Watch the 57-second film](https://rupertbothma.github.io/huisie/#watch)** · [Follow all seven journeys](docs/demo/README.md) · [Hack-mas on X](https://x.com/Rupert_Bothma/status/2138678192193830986)
 
+## Set up your own Huisie
+
+Copy this into a coding agent that can work on your Mac.
+
+```text
+Help us set up our own Huisie. Read https://raw.githubusercontent.com/RupertBothma/huisie/main/SETUP.md and walk us through it one step at a time. Keep secrets out of chat and ask before spending or going live.
+```
+
+The [setup guide](SETUP.md) starts with a free, fictional walkthrough or a private two-person household on your own Fly.io Sprite. You connect your accounts in a private terminal and approve each paid or public step. Each partner signs in with their own passkey.
+
 [![After dinner. Two cats, one trip to Porto and a car in June. Play the 57-second Huisie film.](demo/public/media/huisie.jpg)](https://rupertbothma.github.io/huisie/#watch)
 
 ## Three languages, one Telegram group

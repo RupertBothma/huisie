@@ -17,20 +17,23 @@ import huisie as fly
 import sprite
 
 
-def target(private=False):
-    binding = c.read_private(home.PRIVATE / "sprite.json")
-    info = fly.query("info")
+def identity(info, private):
     url = sprite.origin(info["url"])
     labels = set(info["labels"])
-    c.require(fly.ORG == "personal" and fly.NAME == "huisie" and info["name"] == fly.NAME
-              and binding == dict(id=info["id"], name=fly.NAME, org=fly.ORG, url=url)
+    c.require(fly.ORG == "personal" and (fly.NAME == "huisie" or fly.NAME == host.name()) and info["name"] == fly.NAME
               and info["id"] and {"app:huisie", "env:home"} <= labels and "env:rehearsal" not in labels,
               "Wrong Sprite. Check the household binding and labels.")
     if private:
         access = info["url_settings"]
         c.require(access["auth"] == "sprite" and access.get("private_access", "admins") == "admins",
                   "Keep the household Sprite private while changing services.")
-    return url
+    return dict(id=info["id"], name=fly.NAME, org=fly.ORG, url=url)
+
+
+def target(private=False):
+    binding = c.read_private(home.PRIVATE / "sprite.json")
+    c.require(binding == identity(fly.query("info"), private), "The Sprite differs from the household binding.")
+    return binding["url"]
 
 
 def check_workos(url):
@@ -57,11 +60,15 @@ def check_workos(url):
     return auth
 
 
+def check_image(sha):
+    image = home.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", home.IMAGE])
+    c.require((json.loads(image) or {}).get("org.opencontainers.image.revision") == sha,
+              "Build the private image at the clean local revision first.")
+
+
 def stage():
     sha = fly.revision()
-    image = home.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", home.IMAGE])
-    c.require(json.loads(image).get("org.opencontainers.image.revision") == sha,
-              "Build the private image at the clean local revision first.")
+    check_image(sha)
     blob = home.run(home.RUN + ["--rm", "--network", "none", "--entrypoint", "tar", home.IMAGE, "-czf", "-",
                     "-C", "/app", "huisie", "public", "resources", "home_runtime.py", "deploy/run",
                     "-C", "/usr/bin", "age"])
@@ -84,7 +91,11 @@ def stage():
     print("Staged private release", sha[:12])
 
 
-def provision(url, telegram, calendar):
+def provision(url):
+    check_workos(url)
+    telegram, calendar = (c.read_private(home.PRIVATE / (name + ".json")) for name in ("telegram", "calendar"))
+    home.separate("telegram", telegram)
+    home.separate("calendar", calendar)
     env = home.settings()
     env.update(APP_URL=url, SPRITE_NAME=fly.NAME, GOOGLE_CALENDAR_ID=c.calendar_id(calendar["GOOGLE_CALENDAR_ID"]),
                account=c.account(calendar["account"]), AI_PROVIDER="openai", OPENAI_MODEL=sprite.INTAKE,
@@ -165,11 +176,7 @@ def operate(action, file=None):
     elif action == "stage":
         stage()
     elif action == "install":
-        check_workos(url)
-        bot, calendar = (c.read_private(home.PRIVATE / (name + ".json")) for name in ("telegram", "calendar"))
-        home.separate("telegram", bot)
-        home.separate("calendar", calendar)
-        install(provision(url, bot, calendar), file)
+        install(provision(url), file)
     elif action == "backup":
         run(fly.CURRENT, action)
     elif action == "check":
