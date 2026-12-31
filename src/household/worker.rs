@@ -67,7 +67,7 @@ impl Job {
     }
 }
 
-async fn while_awake<T>(task: impl Future<Output = T>) -> T {
+pub(super) async fn while_awake<T>(task: impl Future<Output = T>) -> T {
     let config = laravel::config();
     let Some(path) = &config.section::<Huisie>().sprite_path else {
         return task.await;
@@ -98,6 +98,9 @@ pub async fn work_once() -> Result<bool> {
     let Some(tg) = config.section::<Huisie>().telegram.as_ref() else {
         return Ok(false);
     };
+    if super::home::enabled() {
+        return super::alerts::deliver(tg).await;
+    }
     let now = wall_now();
     expire(tg, now).await?;
     receipts::reap(tg.chat_id).await?;
@@ -171,6 +174,7 @@ async fn retire_unbound_receipts(scope: &Scope, spec: &ReplySpec) -> Result<()> 
 async fn process(job: &Job) -> Result<Vec<(i64, ReplySpec)>> {
     let scope = job.scope(Some(job.attempts));
     let input = serde_json::from_str(&job.payload)?;
+    let welcome = matches!(input, telegram::Input::Verified);
     let replies = match turn::handle(scope, input).await {
         Ok(replies) => replies,
         Err(_) if job.failures < MAX_RETRIES => {
@@ -184,6 +188,8 @@ async fn process(job: &Job) -> Result<Vec<(i64, ReplySpec)>> {
             .await?;
             return Ok(vec![]);
         }
+        // Keep the welcome for the next lease instead of asking the partners to retry setup.
+        Err(error) if welcome && error.is::<telegram::MembershipUnavailable>() => return Ok(vec![]),
         Err(_) => {
             let mut replies = calendar::recovery(&scope, Some(job.id)).await?;
             if replies.is_empty() {
@@ -230,6 +236,9 @@ async fn process(job: &Job) -> Result<Vec<(i64, ReplySpec)>> {
 
 /// The caller's transaction owns the change and its outgoing references together.
 pub async fn queue(scope: &Scope, operation: &str, replies: &[ReplySpec]) -> Result<()> {
+    if super::home::enabled() {
+        return Ok(());
+    }
     let config = laravel::config();
     let Some(tg) = config
         .section::<Huisie>()
@@ -294,7 +303,11 @@ async fn send_one(
         return Ok(false);
     };
     let delivery = Box::pin(deliver_leased(tg, &job, transient, tick_offset));
-    let sent = job.run(true, delivery).await?;
+    let sent = match job.run(true, delivery).await {
+        // No send has started. Leave the lease in place so the worker rechecks after it expires.
+        Err(error) if error.is::<telegram::MembershipUnavailable>() => return Ok(false),
+        result => result?,
+    };
     Ok(tick_offset.is_none() || sent)
 }
 
@@ -310,7 +323,7 @@ async fn deliver_leased(
         _ => serde_json::from_str(&job.payload)?,
     };
     let epoch = if spec.setup() {
-        telegram::setup_epoch(tg).await?
+        telegram::setup(tg).await?.map(|(epoch, _)| epoch)
     } else {
         telegram::proven_epoch(tg).await?
     };
@@ -322,10 +335,22 @@ async fn deliver_leased(
         release(job, &scope, &spec).await?;
         return Ok(false);
     };
+    // Keep Google event details in memory between membership checks, outside the durable reply.
+    let preview = if matches!(spec.parts.as_slice(), [Part::NextEvent]) {
+        let preview = calendar::next_message().await.ok();
+        if telegram::verify_group().await? != Some(scope.access_epoch) {
+            release(job, &scope, &spec).await?;
+            return Ok(false);
+        }
+        preview
+    } else {
+        None
+    };
     let Some(mut card) = begin_send(job, &scope, &card, tick_offset).await? else {
         return Ok(false);
     };
-    let mut params = json!({"chat_id":scope.chat_id,"text":card.text});
+    let mut params = preview.unwrap_or_else(|| json!({"text":card.text}));
+    params["chat_id"] = json!(scope.chat_id);
     let tokens: Vec<_> = card.buttons.iter().map(|_| laravel::str::random(32)).collect();
     if !tokens.is_empty() {
         let keyboard: Vec<_> = card

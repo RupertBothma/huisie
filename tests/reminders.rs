@@ -691,10 +691,12 @@ async fn shopping_without_a_time_proposes_a_time_only_when_omitted(app: Applicat
 async fn standalone_needs_no_calendar_and_defers_across_midnight(app: Application) -> Result<()> {
     let http = replies(100);
     seed(&app).await?;
+    db::query!("UPDATE household SET name_a='Rae'").update().await?;
     standalone(&app, "2027-01-09", "23:00").await?;
     choose(&app, &http, 5, "a", "Change plan").await?;
     choose(&app, &http, 6, "a", "Quiet 22:00").await?;
-    choose(&app, &http, 7, "b", "For Partner A").await?;
+    choose(&app, &http, 7, "b", "For Rae").await?;
+    db::query!("UPDATE household SET name_a='Ray'").update().await?;
     choose(&app, &http, 8, "a", "Accept reminder").await?;
     assert_eq!(
         db::query!(
@@ -712,7 +714,7 @@ async fn standalone_needs_no_calendar_and_defers_across_midnight(app: Applicatio
     ] {
         assert_eq!(app::household::reminders::tick(utc(time)).await?, expected);
     }
-    assert!(last(&http)["text"].as_str().unwrap().contains("Partner A"));
+    assert!(last(&http)["text"].as_str().unwrap().contains("Reminder for Ray"));
     assert_eq!(
         db::query!("SELECT count(*) FROM events").scalar::<i64>().await?,
         Some(0)

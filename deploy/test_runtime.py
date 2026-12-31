@@ -60,14 +60,17 @@ class Runtime(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), f"{role} /usr/bin:/bin")
                 self.assertEqual((release / "private-file").stat().st_mode & 0o777, 0o600)
 
-    def test_unauthenticated_surface_never_accepts_a_request_or_redirect(self):
+    def test_only_board_sign_in_accepts_a_public_request(self):
         for code in (200, 302, 401, 503):
             with mock.patch.object(s, "probe", return_value=code), self.assertRaises(Stop):
                 s.surface(URL)
         with mock.patch.object(s, "probe", side_effect=lambda url, method, path, *args, **kwargs:
-                               403 if method == "POST" and path == "/api/telegram" else 404) as calls:
+                               403 if method == "POST" and path == "/api/telegram" else
+                               {"/plan": 200, "/plan/household": 401, "/plan/manifest.webmanifest": 200,
+                                "/plan/icon-180.png": 200, "/plan/icon-192.png": 200,
+                                "/plan/icon-512.png": 200}.get(path, 404)) as calls:
             s.surface(URL)
-            self.assertEqual(calls.call_count, 11)
+            self.assertEqual(calls.call_count, 18)
 
     def test_proof_uses_real_update_and_requires_a_recorded_acknowledgement(self):
         update = {"update_id": 41, "message": {"message_id": 7, "from": {"id": 10, "is_bot": False},

@@ -121,7 +121,9 @@ async fn failed_commit_can_retry(_app: Application) -> laravel::Result<()> {
 }
 
 #[laravel::test(app = household)]
-async fn fresh_challenge_and_both_proofs(app: Application) -> laravel::Result<()> {
+async fn fresh_challenge_preserves_the_first_partner_and_rejects_stale_replies(
+    app: Application,
+) -> laravel::Result<()> {
     let http = telegram();
     assert_eq!(verify_group().await?, None);
     let scope = scope("a", 1, 1);
@@ -132,11 +134,10 @@ async fn fresh_challenge_and_both_proofs(app: Application) -> laravel::Result<()
     prove(&app, 3, "a", 80).await;
     assert_eq!(verify_group().await?, None);
     assert!(bind_challenge(&scope, 81).await?);
-    prove(&app, 4, "a", 80).await;
-    prove(&app, 5, "b", 81).await;
+    prove(&app, 4, "b", 80).await;
     assert_eq!(verify_group().await?, None);
     http.assert_nothing_sent();
-    prove(&app, 6, "a", 81).await;
+    prove(&app, 5, "b", 81).await;
     assert_eq!(verify_group().await?, Some(1));
     assert!(scope.is_current().await?);
     http.assert_sent_count(5);
@@ -193,7 +194,9 @@ async fn missing_update_and_status_changes(app: Application) -> laravel::Result<
 }
 
 #[laravel::test(app = household)]
-async fn replacement_or_lookup_failure_pauses_once(app: Application) -> laravel::Result<()> {
+async fn a_replacement_revokes_access_but_a_connection_failure_only_blocks_the_lookup(
+    app: Application,
+) -> laravel::Result<()> {
     let http = client::fake()
         .with("*/getMe", bot_identity())
         .with("*/getChatMemberCount", json!({"ok":true,"result":3}))
@@ -222,12 +225,12 @@ async fn replacement_or_lookup_failure_pauses_once(app: Application) -> laravel:
     assert!(bind_challenge(&scope("a", 4, 2), 82).await?);
     prove(&app, 5, "a", 82).await;
     prove(&app, 6, "b", 82).await;
-    assert_eq!(verify_group().await?, None);
-    assert_eq!(
-        db::query!("SELECT access_epoch FROM household").scalar::<i64>().await?,
-        Some(3)
-    );
+    assert!(verify_group().await.is_err());
     unavailable.assert_sent_count(1);
+    drop(unavailable);
+    let restored = telegram();
+    assert_eq!(verify_group().await?, Some(2));
+    restored.assert_sent_count(5);
     Ok(())
 }
 
@@ -303,15 +306,18 @@ async fn known_ignored_messages_do_not_break_coverage(app: Application) -> larav
 }
 
 #[laravel::test(app = household)]
-async fn expires_on_wall_time(app: Application) -> laravel::Result<()> {
+async fn a_legacy_prompt_still_works_after_the_original_deadline(app: Application) -> laravel::Result<()> {
     let http = telegram();
     post(&app, message(1, "a", "/start")).await;
     assert!(bind_challenge(&scope("a", 1, 1), 90).await?);
     prove(&app, 2, "a", 90).await;
-    app.travel(15.minutes());
-    prove(&app, 3, "b", 90).await;
+    db::query!("UPDATE household SET challenge_until=1").update().await?;
+    app.travel(2.days());
     assert_eq!(verify_group().await?, None);
     http.assert_nothing_sent();
+    prove(&app, 3, "b", 90).await;
+    assert_eq!(verify_group().await?, Some(1));
+    http.assert_sent_count(5);
     Ok(())
 }
 
@@ -472,7 +478,9 @@ fn shifted() -> Application {
 }
 
 #[laravel::test(app = shifted)]
-async fn idle_reset_uses_seven_wall_days(app: Application) -> laravel::Result<()> {
+async fn telegram_can_restart_numbering_after_a_quiet_week_without_losing_enrolment(
+    app: Application,
+) -> laravel::Result<()> {
     let http = telegram();
     app.freeze_second();
     post(&app, message(100, "a", "/start")).await;
@@ -490,11 +498,15 @@ async fn idle_reset_uses_seven_wall_days(app: Application) -> laravel::Result<()
     assert_eq!(verify_group().await?, Some(1));
     app.travel(1.second());
     post(&app, message(50, "b", "/start")).await;
+    assert_eq!(verify_group().await?, Some(1));
+    assert_eq!(
+        db::query!("SELECT last_update_id FROM household")
+            .scalar::<i64>()
+            .await?,
+        Some(50)
+    );
+    post(&app, message(52, "b", "/start")).await;
     assert_eq!(verify_group().await?, None);
-    assert!(bind_challenge(&scope("b", 50, 2), 91).await?);
-    prove(&app, 51, "a", 91).await;
-    prove(&app, 52, "b", 91).await;
-    assert_eq!(verify_group().await?, Some(2));
     http.assert_sent_count(10);
     Ok(())
 }

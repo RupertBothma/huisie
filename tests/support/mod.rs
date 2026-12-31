@@ -1,3 +1,4 @@
+pub mod authkit;
 pub mod ledger;
 
 use app::household::{Scope, telegram::bind_challenge};
@@ -102,6 +103,10 @@ pub async fn proofs(app: &Application) -> laravel::Result<Scope> {
     let scope = scope("a", 1, 1);
     post(app, message(1, "a", "/start")).await;
     assert!(bind_challenge(&scope, 80).await?);
+    // The setup message above stands in for a completed /start delivery.
+    laravel::db::query!("UPDATE inbox SET state='done',payload=NULL WHERE update_id=1 AND state='new'")
+        .update()
+        .await?;
     prove(app, 2, "a", 80).await;
     prove(app, 3, "b", 80).await;
     Ok(scope)

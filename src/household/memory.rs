@@ -836,6 +836,7 @@ async fn answer(
     permitted: [i64; 2],
     combined: bool,
 ) -> Result<Option<String>> {
+    let names = scope.names().await?;
     let mut messages = vec![];
     let mut live = vec![];
     let multiple = sources.len() > 1;
@@ -894,7 +895,10 @@ async fn answer(
         } else {
             source.target = None;
         }
-        messages.push(format!("{prefix}{}", describe(&hit, permitted, topic, multiple)?));
+        messages.push(format!(
+            "{prefix}{}",
+            describe(&hit, permitted, &names, topic, multiple)?
+        ));
         live.push(source);
     }
     *sources = live;
@@ -933,16 +937,14 @@ fn facts(quantity: Option<i64>, unit: Option<&str>, serves: Option<i64>) -> Stri
     text
 }
 
-fn describe(hit: &Evidence, partners: [i64; 2], topic: Topic, multiple: bool) -> Result<String> {
-    let partner = |id: i64| {
-        if id == partners[0] {
-            "Partner A"
-        } else if id == partners[1] {
-            "Partner B"
-        } else {
-            "Unknown author"
-        }
-    };
+fn describe(
+    hit: &Evidence,
+    partners: [i64; 2],
+    names: &super::PartnerNames,
+    topic: Topic,
+    multiple: bool,
+) -> Result<String> {
+    let partner = |id: i64| names.actor(id, partners);
     let by = match hit.approved_decision_id {
         Some(id) => format!("Approved decision #{id}"),
         None => partner(hit.author).to_owned(),
@@ -957,7 +959,9 @@ fn describe(hit: &Evidence, partners: [i64; 2], topic: Topic, multiple: bool) ->
         .map(|id| format!("Telegram message #{id}"))
         .unwrap_or_else(|| "source unavailable".into());
     let details = facts(hit.quantity, hit.unit.as_deref(), hit.serves);
-    let excerpt = if multiple && hit.approved_decision_id.is_none() && hit.wording.chars().count() > 220 {
+    let excerpt = if hit.approved_decision_id.is_some() {
+        names.decision(&hit.wording)
+    } else if multiple && hit.wording.chars().count() > 220 {
         format!("{}…", hit.wording.chars().take(220).collect::<String>())
     } else {
         hit.wording.clone()

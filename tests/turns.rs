@@ -402,6 +402,7 @@ async fn newer_opt_out_retires_earlier_opt_in_preview(app: Application) -> larav
 
 #[laravel::test(app = household)]
 async fn rate_limit_honours_delay_and_caps_retries(app: Application) -> laravel::Result<()> {
+    app.freeze_second();
     let http = telegram().with(
         "*/sendMessage",
         client::response()
@@ -504,10 +505,19 @@ async fn leased_inbox_and_foreign_bot_are_not_claimed(app: Application) -> larav
 async fn direct_confirmation_checks_membership_again(app: Application) -> laravel::Result<()> {
     let a = proofs(&app).await?;
     let target = draft(&a, 0, Purpose::Event, &()).await?.unwrap();
-    let _http = client::fake().with("*/getMe", 503).prevent_stray_requests();
-    let result = confirm_once(&a, target, Action::EventOnly, async || Ok((42, vec![]))).await?;
-    assert_eq!(result, None);
-    assert!(!a.is_current().await?);
+    let http = client::fake().with("*/getMe", 503).prevent_stray_requests();
+    let result = confirm_once(&a, target, Action::EventOnly, async || {
+        panic!("applied while disconnected")
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        db::query!("SELECT count(*) FROM confirmations").scalar::<i64>().await?,
+        Some(0)
+    );
+    drop(http);
+    let _restored = telegram();
+    assert_eq!(app::household::telegram::verify_group().await?, Some(a.access_epoch));
     Ok(())
 }
 
@@ -677,13 +687,54 @@ async fn expired_payloads_of_replaced_bot_are_purged(_app: Application) -> larav
 }
 
 #[laravel::test(app = household)]
-async fn start_after_membership_failure_binds_only_current_neutral_prompt(app: Application) -> laravel::Result<()> {
+async fn a_telegram_outage_defers_a_reply_without_repeating_setup(app: Application) -> laravel::Result<()> {
+    app.freeze_second();
+    proofs(&app).await?;
+    let offline = client::fake().with("*/getMe", 503).prevent_stray_requests();
+    for delay in [1, 2, 4, 61] {
+        assert!(work_once().await?);
+        assert!(!work_once().await?);
+        app.travel(delay.seconds());
+    }
+    offline.assert_sent_count(4);
+    drop(offline);
+
+    let recovered = telegram();
+    assert!(work_once().await?);
+    drop(recovered);
+    let limited = client::fake()
+        .with("*/getMe", bot_identity())
+        .with("*/getChatMemberCount", json!({"ok":true,"result":3}))
+        .with("*/getChatMember", json!({"ok":false,"error_code":429}))
+        .prevent_stray_requests();
+    assert!(!work_once().await?);
+    assert!(!work_once().await?);
+    limited.assert_sent_count(3);
+    drop(limited);
+
+    app.travel(61.seconds());
+    let http = replies();
+    drain().await?;
+    let sent: Vec<_> = http
+        .sent()
+        .into_iter()
+        .filter(|r| r.url().ends_with("/sendMessage"))
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].data()["text"].as_str().unwrap().contains("both verified"));
+    Ok(())
+}
+
+#[laravel::test(app = household)]
+async fn start_after_a_wrong_bot_binds_only_current_neutral_prompt(app: Application) -> laravel::Result<()> {
     let before = replies();
     proofs(&app).await?;
     drain().await?;
     drop(before);
+    let mut wrong = bot_identity();
+    wrong["result"]["id"] = cases()["actors"]["stranger"].clone();
     let http = client::fake()
-        .with("*/getMe", 503)
+        .with("*/getMe", wrong)
         .with("*/sendMessage", json!({"ok":true,"result":{"message_id":89}}))
         .prevent_stray_requests();
     post(&app, message(4, "a", "/start")).await;

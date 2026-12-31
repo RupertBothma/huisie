@@ -1,6 +1,6 @@
 [package]
 name = "huisie"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -13,6 +13,7 @@ name = "app"
 gcp_auth = "0.13.1"
 laravel-rust = { version = "0.7", features = ["database-sqlite", "ai"] }
 mimalloc = "0.1"
+resvg = { version = "0.51.0", default-features = false, features = ["text", "fontdb"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -21,6 +22,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "time", "net"] }
 tracing = "0.1"
+workos = "4.1.0"
 
 # Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
 [profile.dev]
@@ -30,4 +32,6 @@ debug = "line-tables-only"
 debug = false
 
 [dev-dependencies]
+aws-lc-rs = { version = "1.20", default-features = false }
+jsonwebtoken = { version = "10.4", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["test-util"] }

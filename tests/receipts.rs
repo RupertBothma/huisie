@@ -168,7 +168,7 @@ async fn photo_replay_and_attach(_app: Application) -> laravel::Result<()> {
 }
 
 fn with_photos(dir: &tempfile::TempDir) -> Application {
-    configured()
+    authkit::configure(configured())
         .with_env("HUISIE_PHOTO_DIR", dir.path().display().to_string())
         .create()
 }
@@ -1190,6 +1190,66 @@ async fn same_purpose_reservations_are_distinct_for_both_purchase_paths() -> lar
                 .await?,
             Some(4500)
         );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn attach_a_personal_receipt_to_a_confirmed_purchase_without_charging_groceries(
+    _app: Application,
+) -> laravel::Result<()> {
+    let dir = private_dir();
+    let app = with_photos(&dir);
+    app.travel_to("2027-01-02T10:00:00Z".parse::<Timestamp>()?);
+    app.scope(async || -> laravel::Result<()> {
+        let http = providers();
+        let s = proofs(&app).await?;
+        drain().await?;
+        let purchase: Intake = serde_json::from_value(json!({"requests":[{"plan":{
+            "question":{"ask":"bought","name":"Headphones","amount":8000},
+            "checks":{"uncertain":[],"evidence":[]}
+        }}]}))?;
+        let model = IntakeAgent::fake().reply(purchase).prevent_stray_prompts();
+        send(&app, 4, "I bought headphones for €80", 80).await;
+        drain().await?;
+        choose(&app, &http, 5, "Confirm").await?;
+        drop(model);
+        let mut fields = receipt();
+        fields["shop"] = json!("Audio shop");
+        fields["total"] = json!(8000);
+        fields["date"] = json!("2027-01-02");
+        fields["items"] = json!(["Headphones"]);
+        fields["category"] = json!("personal");
+        let _model = IntakeAgent::fake().reply(extraction(fields)).prevent_stray_prompts();
+        photo(&app, 6).await?;
+        let review = last(&http);
+        assert!(review["reply_markup"].to_string().contains("Headphones"), "{review}");
+        assert!(!review["reply_markup"].to_string().contains("Save"));
+        let session = authkit::session(&app, "a").await;
+        app.get("/plan/household")
+            .with_session(session.clone())
+            .await
+            .assert_json_path("ledger.state.pending", 1);
+        assert_eq!(read_budget(&s, "2027-01").await?.pending, 0);
+        choose(&app, &http, 7, "Attach to #").await?;
+        app.get("/plan/household")
+            .with_session(session)
+            .await
+            .assert_json_path("ledger.state.pending", 0);
+        assert!(last(&http)["text"].as_str().unwrap().contains("No additional charge"));
+        let count = db::query!("SELECT count(*) FROM confirmed_expenses WHERE chat_id={s.chat_id}")
+            .scalar::<i64>()
+            .await?;
+        assert_eq!(count, Some(1));
+        let personal = db::query!(
+            "SELECT sum(e.amount) FROM confirmed_expenses e JOIN receipts r
+             ON r.chat_id=e.chat_id AND r.expense_id=e.id WHERE e.category='personal' AND e.chat_id={s.chat_id}"
+        )
+        .scalar::<i64>()
+        .await?;
+        assert_eq!(personal, Some(8000));
+        assert_eq!(read_budget(&s, "2027-01").await?.spent, 0);
         Ok(())
     })
     .await

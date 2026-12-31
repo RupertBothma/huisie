@@ -6,6 +6,8 @@
 __pycache__/
 /deploy/*.json
 /deploy/*.pem
+*.agekey
+*.sqlite.age
 .pi/
 /.cargo/config.local.toml
 /.codex
@@ -23,4 +25,6 @@ node_modules/
 !/storage/app/
 !/storage/logs/
 /target
+/demo/generated
+/demo/dist
 Thumbs.db

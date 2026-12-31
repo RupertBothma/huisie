@@ -578,3 +578,84 @@ async fn march_survives_restart() {
         10000
     );
 }
+
+fn private_command(house: &Household) -> std::process::Command {
+    let mut cmd = house.normal();
+    for key in [
+        "GOOGLE_CALENDAR_ID",
+        "TELEGRAM_CHAT_ID",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_BOT_USERNAME",
+        "TELEGRAM_WEBHOOK_SECRET",
+        "PARTNER_A_ID",
+        "PARTNER_B_ID",
+        "HUISIE_PHOTO_DIR",
+        "PI_PROVIDER",
+        "PI_MODEL",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("HUISIE_HOME", "true")
+        .env("WORKOS_CLIENT_ID", "client_fixture")
+        .env("HUISIE_EMAIL_A", "a@example.test")
+        .env("HUISIE_EMAIL_B", "b@example.test")
+        .env("APP_URL", "https://home.example.test")
+        .env("APP_DEBUG", "false")
+        .env("SESSION_DRIVER", "database")
+        .env("SESSION_SECURE_COOKIE", "true")
+        .env("SESSION_ENCRYPT", "true")
+        .env("SESSION_LIFETIME", "120");
+    cmd
+}
+
+#[tokio::test]
+async fn private_and_rehearsal_databases_are_mutually_exclusive_even_during_upgrades() {
+    let private = Household::new().await;
+    assert!(succeeds(private_command(&private).args(["migrate", "--force"])));
+    assert!(succeeds(private_command(&private).args(["huisie:check", "--online"])));
+    assert!(succeeds(
+        private_command(&private)
+            .env("HUISIE_SPRITE", "true")
+            .env("APP_URL", "https://my-home-abc.sprites.app")
+            .arg("huisie:check")
+    ));
+    assert!(!succeeds(private_command(&private).arg("huisie:demo-seed")));
+    assert!(!succeeds(private.command().arg("migrate")));
+    assert!(!succeeds(private.normal().args(["migrate", "--force"])));
+    for (key, value) in [
+        ("APP_URL", "http://home.example.test"),
+        ("APP_URL", "https://user@home.example.test"),
+        ("HUISIE_DEMO_OFFSET_SECONDS", "0"),
+        ("HUISIE_DEMO_BOT_ADMIN", "true"),
+        ("HUISIE_SPRITE", "true"),
+        ("HUISIE_TEST_TELEGRAM_PORT", "1"),
+        ("APP_DEBUG", "true"),
+        ("TELEGRAM_BOT_TOKEN", "123:incomplete"),
+        ("SESSION_ENCRYPT", "false"),
+        ("SESSION_SECURE_COOKIE", "false"),
+        ("SESSION_LIFETIME", "121"),
+        ("SESSION_DRIVER", "cookie"),
+        ("HUISIE_EMAIL_B", "short"),
+        ("WORKOS_CLIENT_ID", ""),
+        ("HUISIE_EMAIL_A", ""),
+        ("GOOGLE_CALENDAR_ID", "missingKey"),
+    ] {
+        assert!(
+            !succeeds(private_command(&private).env(key, value).arg("huisie:check")),
+            "accepted {key}"
+        );
+    }
+    assert!(!succeeds(
+        private_command(&private)
+            .env("HUISIE_EMAIL_B", "A@example.test")
+            .arg("huisie:check")
+    ));
+    assert_eq!(private.number("SELECT count(*) FROM home_access").await, 2);
+    assert_eq!(private.number("SELECT count(*) FROM financial_profiles").await, 0);
+    assert_eq!(private.number("SELECT count(*) FROM goals").await, 0);
+    let demo = Household::new().await;
+    demo.migrate();
+    assert!(!succeeds(private_command(&demo).args(["migrate", "--force"])));
+    assert_eq!(demo.number("SELECT count(*) FROM home_access").await, 0);
+    assert!(succeeds(demo.command().arg("huisie:demo-seed")));
+}

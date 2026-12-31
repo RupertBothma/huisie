@@ -281,7 +281,13 @@ impl Funding {
                 .scalar::<i64>()
                 .await?
                 .is_some();
-        if impact.revision == 0 {
+        if db::query!("SELECT 1 FROM financial_profiles WHERE chat_id={scope.chat_id}")
+            .scalar::<i64>()
+            .await?
+            .is_some()
+        {
+            impact.blocked = Some("Use /board to compare the change with your household plan.".into());
+        } else if impact.revision == 0 {
             impact.blocked = Some("There’s no monthly savings capacity on record.".into());
         } else if later || bounded {
             impact.blocked = Some("An approved schedule already covers this period. Review its dates first.".into());
@@ -442,7 +448,7 @@ impl Impact {
             .map_or(goal.monthly, Rate::amount)
     }
 
-    pub(super) fn describe(&self, change: &Change) -> Result<String> {
+    pub(super) fn describe(&self, change: &Change, names: Option<&super::PartnerNames>) -> Result<String> {
         let mut text = format!("{} · {} monthly capacity", change.purpose, euros(self.capacity));
         if let Some(plan) = &self.scenario {
             let [holiday, ..] = trip(&self.inputs)?;
@@ -461,7 +467,7 @@ impl Impact {
                         None,
                         new.deadline.as_deref(),
                         new.priority,
-                        new.owner.as_deref(),
+                        new.owner.as_deref().map(|role| names.map_or(role, |n| n.label(role))),
                         new.next_task.as_deref(),
                         new.review_date.as_deref()
                     )

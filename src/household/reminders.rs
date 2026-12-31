@@ -221,10 +221,15 @@ pub async fn tick(now_utc: i64) -> Result<usize> {
     let Some(tg) = &config.section::<Huisie>().telegram else {
         return Ok(0);
     };
+    if super::home::enabled() {
+        super::alerts::payday(tg, now_utc).await?;
+        return Ok(usize::from(super::alerts::deliver(tg).await?));
+    }
     worker::expire(tg, super::wall_now()).await?;
     let Some(epoch) = telegram::proven_epoch(tg).await? else {
         return Ok(0);
     };
+    super::planning::payday::queue(tg, epoch, now_utc).await?;
     let verified = refresh_pending(tg, now_utc).await?;
     let due = db::query!(
         "SELECT id,revision FROM reminders WHERE chat_id={tg.chat_id}

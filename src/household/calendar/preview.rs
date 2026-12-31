@@ -607,11 +607,12 @@ pub(in crate::household) async fn resolve(
                 let Some(request) = plan.reminder_request().ok().flatten() else {
                     return Ok(None);
                 };
+                let names = scope.names().await?;
                 let who = match request.recipients {
                     Recipients::Both => "both partners",
-                    Recipients::Me if request.requester_id == permitted[0] => "Partner A",
-                    Recipients::Partner if request.requester_id == permitted[1] => "Partner A",
-                    _ => "Partner B",
+                    Recipients::Me if request.requester_id == permitted[0] => &names.a,
+                    Recipients::Partner if request.requester_id == permitted[1] => &names.a,
+                    _ => &names.b,
                 };
                 text.push_str(&format!(
                     "\nRemind {who} to {} on {} Amsterdam.",

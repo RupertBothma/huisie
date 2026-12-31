@@ -1,4 +1,5 @@
 mod google;
+mod next;
 mod preview;
 
 use super::{
@@ -8,12 +9,13 @@ use super::{
     turn::{self, Action, DraftRef, Part, ReplySpec},
     worker::queue,
 };
-pub(crate) use google::check_writer;
+pub(crate) use google::check_access;
 use google::{Google, Lookup, Write};
 use laravel::{
     Result, db,
     time::{Timestamp, ZonedDateTime},
 };
+pub(super) use next::next_message;
 use preview::Stage;
 pub(super) use preview::{Proposal, edit, instant, prepare, resolve, valid_fields};
 use serde::{Deserialize, Serialize};
@@ -117,6 +119,67 @@ pub(super) async fn reminder_slot(instant: i64, event_start: i64) -> Availabilit
         )
         .await
         .unwrap_or(Availability::Unknown)
+}
+
+pub(super) async fn travel_dates(scope: &Scope, from: &str, to: &str) -> Result<String> {
+    Ok(travel_check(scope, from, to).await?.text)
+}
+
+pub(super) struct TravelCheck {
+    pub text: String,
+    pub clash: Option<String>,
+    pub alternative: Option<(String, String)>,
+}
+
+pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<TravelCheck> {
+    use laravel::time::{ToSpan, civil::Date};
+    let start = from.parse::<Date>()?;
+    let end = to.parse::<Date>()?;
+    if end < start || end > start.checked_add(90.days())? || !scope.is_current().await? {
+        return Err(unavailable());
+    }
+    let mut windows = vec![];
+    for offset in [0, 7, 14] {
+        let first = start.checked_add(offset.days())?;
+        let last = end.checked_add((offset + 1).days())?;
+        windows.push(Window {
+            start: instant(&first.to_string(), "00:00").ok_or_else(unavailable)?,
+            end: instant(&last.to_string(), "00:00").ok_or_else(unavailable)?,
+        });
+    }
+    let conflicts = Google::open().await?.travel(&windows).await?;
+    if !scope.is_current().await? {
+        return Err(unavailable());
+    }
+    let Some(first) = conflicts[0] else {
+        return Ok(TravelCheck {
+            text: format!("No clash found on the family calendar, {from} to {to}."),
+            clash: None,
+            alternative: None,
+        });
+    };
+    let clash = local(first)?.date();
+    let mut text = format!("Busy on the family calendar on {clash}.");
+    let alternative = if let Some(i) = conflicts.iter().position(Option::is_none) {
+        let offset = (i as i64 * 7).days();
+        let range = (
+            start.checked_add(offset)?.to_string(),
+            end.checked_add(offset)?.to_string(),
+        );
+        text.push_str(&format!(
+            " {} to {} looks clear. Check the price and payment terms for those dates.",
+            range.0, range.1
+        ));
+        Some(range)
+    } else {
+        text.push_str(" The next two weekly alternatives also clash.");
+        None
+    };
+    Ok(TravelCheck {
+        text,
+        clash: Some(clash.to_string()),
+        alternative,
+    })
 }
 
 pub async fn find_slots(scope: &Scope, window: Window) -> Result<Availability> {

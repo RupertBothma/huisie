@@ -18,11 +18,34 @@ async fn work(
         return Ok(());
     }
 
+    let mut last_minute = None;
     loop {
+        let config = laravel::config();
+        let settings = config.section::<Huisie>();
+        if settings.home.is_some()
+            && let Some(tg) = &settings.telegram
+        {
+            let now = domain_now();
+            if last_minute != Some(now / 60) {
+                crate::household::alerts::payday(tg, now).await?;
+                last_minute = Some(now / 60);
+            }
+        }
         if !work_once().await? {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+/// Show read-only financial examples on an empty private board and in its Telegram group.
+#[command("huisie:finance-demo")]
+async fn finance_demo() -> laravel::Result<()> {
+    use crate::household::planning::demo;
+    if !db::transaction(async |_| demo::switch(true).await).await? && !demo::active().await? {
+        return Err(laravel::Error::msg("Demo figures require an empty private board."));
+    }
+    println!("Fictional figures enabled. End the demo from the board to enter real finances.");
+    Ok(())
 }
 
 /// Reconcile the household calendar and deliver eligible reminders once.

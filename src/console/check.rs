@@ -11,6 +11,46 @@ async fn check(
 ) -> Result<()> {
     let config = laravel::config();
     let settings = config.section::<Huisie>();
+    if settings.home.is_some() {
+        let home = db::query!("SELECT count(*) FROM household WHERE chat_id=0 AND bot_id=0 AND partner_a=1 AND partner_b=2 AND proof_a AND proof_b AND access_epoch=1").scalar::<i64>().await?;
+        if home != Some(1)
+            || db::query!("SELECT count(*) FROM household").scalar::<i64>().await? != Some(1)
+            || db::query!("SELECT count(*) FROM home_access").scalar::<i64>().await? != Some(2)
+            || db::query!("SELECT fictional FROM huisie_installation WHERE id=1")
+                .scalar::<i64>()
+                .await?
+                != Some(0)
+        {
+            return Err(Error::msg("Check private household database and identities"));
+        }
+        let Some(kit) = &settings.authkit else {
+            return Err(Error::msg("Missing WorkOS configuration"));
+        };
+        let client = kit.client.client_id();
+        if db::query!("SELECT 1 FROM workos_accounts WHERE client_id <> {client} LIMIT 1")
+            .scalar::<i64>()
+            .await?
+            .is_some()
+        {
+            return Err(Error::msg("WorkOS client does not match this household"));
+        }
+        println!("Private household and WorkOS account configuration OK");
+        if online {
+            if let Some(tg) = settings.telegram.as_ref() {
+                if !telegram::members_present(tg).await.unwrap_or(false) {
+                    return Err(Error::msg("Telegram privacy or member lookup failed"));
+                }
+                println!("Telegram privacy and three current members OK");
+            }
+            if settings.calendar.is_some() {
+                calendar::check_access()
+                    .await
+                    .map_err(|_| Error::msg("Google Calendar reader access could not be verified"))?;
+                println!("Google Calendar read-only access OK");
+            }
+        }
+        return Ok(());
+    }
     let tg = settings
         .telegram
         .as_ref()
@@ -48,11 +88,11 @@ async fn check(
     }
     println!("Configuration, release files and household database OK");
     if online {
-        if !telegram::members_present(tg).await {
+        if !telegram::members_present(tg).await.unwrap_or(false) {
             return Err(Error::msg("Telegram privacy or member lookup failed"));
         }
         println!("Telegram privacy and three current members OK");
-        calendar::check_writer()
+        calendar::check_access()
             .await
             .map_err(|_| Error::msg("Google Calendar writer access could not be verified"))?;
         println!("Google Calendar writer access OK");

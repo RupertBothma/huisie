@@ -14,7 +14,9 @@ const CALENDAR: &str = "http://127.0.0.1:1/calendar/v3/calendars/family/events*"
 const LINK: &str = "https://calendar.google.com/calendar/event?eid=fixture";
 
 fn calendar_app() -> Application {
-    configured().with_env("GOOGLE_CALENDAR_ID", "family").create()
+    authkit::configure(configured())
+        .with_env("GOOGLE_CALENDAR_ID", "family")
+        .create()
 }
 
 fn page(items: Value) -> Value {
@@ -29,6 +31,178 @@ fn list_fields(request: &client::Request) -> String {
         .unwrap()
         .1
         .into_owned()
+}
+
+#[laravel::test(app = calendar_app)]
+async fn next_event_is_a_read_only_telegram_preview(app: Application) -> Result<()> {
+    let http = replies(100).with(CALENDAR, |r: &client::Request| {
+        assert_eq!(r.method(), "GET");
+        assert!(!db::in_transaction().unwrap());
+        let fields = list_fields(r);
+        for field in ["description", "attendees", "location", "conferenceData"] {
+            assert!(!fields.contains(field));
+        }
+        let mut next = json!({"id":"series_20270108T173000Z","status":"confirmed",
+            "start":{"dateTime":"2027-01-08T17:30:00Z"},"end":{"dateTime":"2027-01-08T20:00:00Z"}});
+        if r.url().contains("events?") {
+            assert!(r.url().contains("singleEvents=true") && r.url().contains("orderBy=startTime"));
+            assert!(r.url().contains("timeMin=") && !fields.contains("summary"));
+            if r.url().contains("pageToken=second") {
+                return page(json!([next,{"id":"later","status":"confirmed",
+                    "start":{"dateTime":"2027-01-09T12:00:00Z"},"end":{"dateTime":"2027-01-09T13:00:00Z"}}]));
+            }
+            return json!({"accessRole":"writer","items":[{"id":"gone","status":"cancelled"},
+                {"id":"ongoing","status":"confirmed","start":{"dateTime":"2027-01-02T10:00:00Z"},
+                "end":{"dateTime":"2027-01-02T14:00:00Z"}}],"nextPageToken":"second"});
+        }
+        assert!(r.url().starts_with(&format!("{EVENTS}/series_20270108T173000Z?")));
+        assert!(fields.contains("summary") && fields.contains("visibility"));
+        next["summary"] = json!("Dinner <friends> & family");
+        next["htmlLink"] = json!(LINK);
+        next
+    });
+    seed(&app).await?;
+    for (id, actor) in [(4, "a"), (5, "b")] {
+        if id == 4 {
+            post(&app, message(id, actor, "/next@HuisieBot")).await;
+            drain().await?;
+        } else {
+            ask(
+                &app,
+                id,
+                "What’s next on our calendar?",
+                json!([{"next_event":{"checks":{"uncertain":[],"evidence":[]}}}]),
+            )
+            .await?;
+        }
+        let card = last(&http);
+        let text = card["text"].as_str().unwrap();
+        for phrase in [
+            "Up next",
+            "<blockquote>",
+            "<b>Dinner &lt;friends&gt; &amp; family</b>",
+            "Friday 8 January 2027",
+            "18:30–21:00",
+            "Amsterdam",
+            "format=\"r\"",
+        ] {
+            assert!(text.contains(phrase), "missing {phrase}");
+        }
+        assert_eq!(card["parse_mode"], "HTML");
+        assert_eq!(card["protect_content"], true);
+        assert_eq!(card["link_preview_options"]["is_disabled"], true);
+        assert_eq!(
+            card["reply_markup"]["inline_keyboard"],
+            json!([[{"text":"Open in Google Calendar","url":LINK,"style":"primary"}]])
+        );
+    }
+    assert_eq!(
+        db::query!("SELECT count(*) FROM effects WHERE spec LIKE '%next_event%'")
+            .scalar::<i64>()
+            .await?,
+        Some(2)
+    );
+    assert_eq!(db::query!("SELECT (SELECT count(*) FROM effects WHERE spec LIKE '%friends%' OR spec LIKE '%series_%' OR spec LIKE '%eid=%') +
+        (SELECT count(*) FROM events) + (SELECT count(*) FROM event_operations) + (SELECT count(*) FROM drafts WHERE status='pending')
+        + (SELECT count(payload) FROM inbox WHERE state='done')").scalar::<i64>().await?,Some(0));
+    Ok(())
+}
+
+#[laravel::test(app = calendar_app)]
+async fn next_event_hides_private_titles_and_preserves_all_day_dates(app: Application) -> Result<()> {
+    let http = replies(100).with(CALENDAR, |r: &client::Request| {
+        assert!(r.url().contains("events?") && !list_fields(r).contains("summary"));
+        json!({"timeZone":"Africa/Johannesburg","accessRole":"writer","nextSyncToken":"end",
+             "items":[{"id":"holiday","visibility":"private","status":"confirmed",
+             "summary":"Sensitive name","htmlLink":"https://example.org/private",
+             "start":{"date":"2027-01-08"},"end":{"date":"2027-01-10"}}]})
+    });
+    seed(&app).await?;
+    post(&app, message(4, "a", "/next")).await;
+    drain().await?;
+    let card = last(&http);
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains("Private event") && text.contains("All day") && text.contains("8–9 January 2027"));
+    assert!(!text.contains("10 January") && !text.contains("23:00"));
+    assert!(!card.to_string().contains("Sensitive") && !card.to_string().contains("example.org"));
+    Ok(())
+}
+
+#[laravel::test(app = calendar_app)]
+async fn next_event_rechecks_visibility_before_showing_a_title(app: Application) -> Result<()> {
+    let http = replies(100).with(CALENDAR, |r: &client::Request| {
+        let mut item = json!({"id":"train","status":"confirmed","start":{"dateTime":"2027-01-08T22:40:00Z"},
+            "end":{"dateTime":"2027-01-09T01:10:00Z"}});
+        if r.url().contains("events?") {
+            return page(json!([item]));
+        }
+        item["visibility"] = json!("confidential");
+        item["htmlLink"] = json!(LINK);
+        item["summary"] = json!("Unpublished title");
+        item
+    });
+    seed(&app).await?;
+    post(&app, message(4, "b", "/next")).await;
+    drain().await?;
+    let card = last(&http);
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains("Private event") && text.contains("23:40") && text.contains("02:10"));
+    assert!(!card.to_string().contains("Unpublished") && !card.to_string().contains("eid="));
+    Ok(())
+}
+
+#[laravel::test(app = calendar_app)]
+async fn next_event_bounds_titles_and_keeps_untrusted_links_out_of_the_button(app: Application) -> Result<()> {
+    let http = replies(100).with(CALENDAR, |r: &client::Request| {
+        let mut item = json!({"id":"event","status":"tentative","start":{"dateTime":"2027-01-08T12:00:00Z"},
+            "end":{"dateTime":"2027-01-08T14:00:00Z"}});
+        if r.url().contains("events?") {
+            return page(json!([item]));
+        }
+        item["htmlLink"] = json!("https://calendar.google.com@elsewhere.example/calendar/event?eid=notgoogle");
+        item["summary"] = json!(format!("Party\n<new> {}", "🎉".repeat(220)));
+        item
+    });
+    seed(&app).await?;
+    post(&app, message(4, "b", "/next")).await;
+    drain().await?;
+    let card = last(&http);
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains("Tentative") && text.contains("Party &lt;new&gt; ") && text.contains("…</b>"));
+    assert!(text.chars().count() < 260);
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"][0][0]["url"],
+        "https://calendar.google.com/calendar/r/day/2027/1/8"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = calendar_app)]
+async fn next_event_distinguishes_empty_from_unavailable(app: Application) -> Result<()> {
+    for (id, response, phrase) in [
+        (
+            4,
+            json!({"accessRole":"writer","timeZone":"Africa/Johannesburg","items":[]}),
+            "No upcoming events",
+        ),
+        (5, json!({"error":"denied"}), "couldn’t check"),
+        (
+            6,
+            json!({"accessRole":"writer","timeZone":"Africa/Johannesburg"}),
+            "couldn’t check",
+        ),
+    ] {
+        let http = replies(100).with(CALENDAR, response);
+        if id == 4 {
+            seed(&app).await?;
+        }
+        post(&app, message(id, "a", "/next")).await;
+        drain().await?;
+        let card = last(&http);
+        assert!(card["text"].as_str().unwrap().contains(phrase));
+        assert!(card.get("reply_markup").is_none());
+    }
+    Ok(())
 }
 
 fn saved(request: &client::Request) -> Value {
@@ -1149,5 +1323,45 @@ async fn malformed_linked_reminder_does_not_remove_the_event(app: Application) -
     button(&http, "Add 18:30").await?;
     http.assert_sent(|r| r.data()["text"].as_str().is_some_and(|s| s.contains("single line")));
     http.assert_not_sent(|r| r.data().to_string().contains("private"));
+    Ok(())
+}
+
+#[laravel::test(app=calendar_app)]
+async fn a_full_holiday_window_checks_private_busy_time_and_does_not_guess_on_failure(app: Application) -> Result<()> {
+    let protected = "Private appointment";
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _http = replies(100).with(CALENDAR, move |r: &client::Request| {
+        assert_eq!(r.method(), "GET");
+        assert!(!db::in_transaction().unwrap());
+        let fields = list_fields(r);
+        assert!(fields.contains("transparency") && !fields.contains("summary"));
+        match count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => page(json!([
+                {"id":"private","status":"confirmed","visibility":"private","summary":protected,
+                    "start":{"dateTime":"2027-05-10T12:00:00+02:00"},"end":{"dateTime":"2027-05-10T13:00:00+02:00"}},
+                {"id":"optional","status":"confirmed","transparency":"transparent",
+                    "start":{"date":"2027-05-16"},"end":{"date":"2027-05-19"}}
+            ])),
+            1 => page(json!([])),
+            _ => json!({"error":"access denied"}),
+        }
+    });
+    proofs(&app).await?;
+    drain().await?;
+    let session = authkit::session(&app, "a").await;
+    for expected in [
+        "2027-05-10. 2027-05-15 to 2027-05-22",
+        "No clash found",
+        "Dates unknown",
+    ] {
+        let res = app
+            .post("/plan/previews")
+            .with_session(session.clone())
+            .json(json!({"request":{"action":"dates","start":"2027-05-08","end":"2027-05-15"}}))
+            .await;
+        res.assert_ok();
+        let reply = res.json()["availability"].as_str().unwrap().to_string();
+        assert!(reply.contains(expected) && !reply.contains(protected), "{reply}");
+    }
     Ok(())
 }

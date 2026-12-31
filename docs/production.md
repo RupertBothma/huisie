@@ -1,0 +1,208 @@
+# Huisie Home 1.0
+
+Use a separate installation and dedicated accounts for your household. The examples below use Amsterdam time and euros. Keep rehearsal credentials, clocks and databases separate. Check your host’s available regions before adding personal data.
+
+## Your first plan
+
+Open `/plan` and select **Set up my passkey** the first time. Use your own household email. Follow WorkOS’s email verification and passkey prompts. On later visits choose **Sign in with a passkey**. An email code alone cannot open the board. The verified account selects your partner slot automatically. The household name menu lets you edit both display names. Changing a name leaves the accounts, saved records and votes with the original partner slots.
+
+1. **Set up finances.** In Money, enter current spendable cash, excluding money already in savings. Include unspent reservations. Set the cash minimum, monthly cushion, shared personal spending limit and spending so far this month. Use the first unreceived monthly pay that will fund goals. Add each other regular net income with its own next arrival date. Reserve regular spending once per funding month. List remaining living costs before that payday and upcoming bills by their next unpaid date. Count each cost once. Preview, send for review, then both open Decisions and approve the same version.
+2. **Check a purchase.** Try a price. Check the remaining budget and the lowest projected cash balance. A preview never changes the ledger. Only record a purchase after it happens. Undo corrects a duplicate this month. Refund records a real credit on a purchase from this or last month. A credit for last month only increases cash. Reconcile older credits during check-in.
+3. **Brainstorm.** Add an idea and an optional next step. Ideas have no cost until you fund them. Open the card to price it, set a target and test contributions. Record existing goal balances under **I had savings before setup**. Check their sum against your actual savings.
+4. **Compare holidays.** Include the full cost, deposit, payment deadlines and travel dates. Save alternatives on the same card to compare price, timing and delays to other goals. Calendar checks include both dates and suggest weekly alternatives when available. Unknown availability needs checking separately.
+5. **Fund several goals.** Use Funding order to drag or move goals. Set protected minimums to keep several moving. Review changes in the payday table before proposing an order. Unused personal reservations expire at month-end. Use a savings goal for money earmarked across months.
+6. **Decide together.** Each person reviews and approves independently. A revision or a change to the underlying figures can require two new approvals. Facts such as purchases, deposits and observed balances can be logged by either partner. Both see them.
+7. **Reconcile.** At payday or whenever a deposit clears, verify the observed balance, spending so far, next pay dates and unpaid bills. Record partial or skipped contributions. Preview a new schedule from the confirmed figures. Check again at month-end. Don’t record a payment twice if it was already included in a check-in.
+
+Huisie works in euro cents and Amsterdam dates. It projects up to 60 monthly funding dates. Income and bills on the same date are netted together. Check the order of same-day payments with your bank. If a payday has passed or figures are missing, update them before relying on an affordability result. Huisie has no bank connection, transfers, booking or calendar writes.
+
+## Try the fictional finances
+
+On an empty Home board, open **Money → Try demo figures**. Both partners and the private Telegram group see the same read-only example. **End demo** returns both partners to the empty board and closes outstanding Telegram previews. You can try it again while the household still has no financial records.
+
+The demo has €5,200 in net monthly pay, €2,550 in bills and €1,750 in regular spending including the personal allowance. From the remaining €900, the household saves €150 for emergencies, €250 towards a replacement car and €400 for a home deposit. That leaves a €100 cushion.
+
+1. Ask “How much do we have left this month?” Of the €300 personal allowance, €160 has been spent.
+2. Try “Can we buy headphones for €80?” and then “What about €120 instead?” Both fit the €140 budget. The second would take cash €20 below the €400 minimum before payday.
+3. Ask “Can we go to Porto?” Then try “What if the trip costs €1,500 instead?” Tap **Explore timeline** and switch between **Agreed plan** and **Earlier €1,200 quote**. The €1,500 trip takes €375 on the next payday, €75 more than the earlier quote. The car moves back one month. The home deposit keeps its finish date and €100 stays in the cushion. The example dates roll forward with the next payday.
+
+The board won’t save demo purchases, votes or changes to goals. Your account settings, group and connected calendar are live. Telegram keeps its own history. Keep calendar events and private messages out of recordings.
+
+## Plan in Telegram
+
+Talk to each other as usual in the private household group. A message like “That bike is back in stock” followed by “Can we fit €180 in this month?” gives Huisie enough to check the budget. Either partner can continue in English, Dutch or Afrikaans, by text, voice note or a screenshot sent as a photo.
+
+Huisie waits for about eight seconds of quiet. Another message restarts the pause. It considers one reply for the exchange and tries to stay quiet for casual chat, thanks and questions you’ve already settled. Automatic replies arrive silently. A concrete proposal can prompt a suggestion, at most once a minute. A follow-up or a fresh question can still get an answer. If Huisie misses something, reply to its message, mention the bot or use a command for a direct response.
+
+Send `/start` for **Check purchase**, **New idea**, **Plan a trip**, **Calendar**, **Goals**, **Finances** or **Things to decide**. You can pin the menu. Use Telegram’s Reply on a specific preview to choose it when discussing several ideas.
+
+### Reading a timeline
+
+The chart shows the next twelve paydays. Each filled block marks a contribution. Read down a column to see which goals share a payday. Grey shows the starting plan, green the proposal, and orange any extra saving months after the old finish date. The dates beside the goal show when you expect to have the money. Payment deadlines and travel dates appear separately.
+
+The first comparison starts from the agreed plan. **Compare both options** compares the earlier quote directly with the new one. Check the column headings before reading the change. The amount left over already includes the cushion.
+
+Tap **Explore timeline** within 15 minutes and sign in to see every goal. Pick a month to see that payday’s budget. Use the year arrows for later paydays. The link opens a preview and expires if the household plan changes. For a fresh version, ask again or reopen a saved option. Telegram retains messages in the chat after the link expires.
+
+Huisie renders the image locally with [resvg](https://docs.rs/resvg/0.51.0/resvg/) and [Inter](https://github.com/rsms/inter/releases/tag/v4.1) ([font licence](../src/household/planning/assistant/fonts/LICENSE.txt)). It uploads the image directly to the private group with the [Telegram photo API](https://core.telegram.org/bots/api#sendphoto). The image shows up to four goals and combines the rest in the budget. A text response still works when an image is unavailable.
+
+### From conversation to shared decision
+
+1. Share a holiday quote and ask “Can we make this work?” Include the total for everyone, any deposit, payment deadlines and travel dates when you know them.
+2. Check the extracted terms. Huisie asks one question at a time about missing or uncertain figures. A travel date never implies the payment deadline. **Show why** explains the numbers. **Find better dates** tries a clear alternative from the next two weeks when one is available. Verify the supplier’s price and terms for the new dates.
+3. While a trip is the latest preview, either partner can send “What if the trip costs €1,500 instead?” as an ordinary group message. Within 15 minutes Huisie keeps the destination, payment terms and travel dates, then shows the price difference and checks the savings plan again. You can also send a voice note such as “En as ons die volgende naweek gaan vir €395?” to move both travel dates forward seven days. **Compare both options** shows the two forecasts side by side. To switch trips, name the other destination or reply to its preview.
+4. **Save to board** keeps the options on one goal. It allocates no money and casts no vote. Return via **Resume comparison**, **Things to decide** or the saved board card. The bot checks current figures again.
+5. Open **Review together** and sign in. One partner sends the chosen option for review. The same link then opens that review for the other partner. Each person must approve the same version. The forecast updates after the second approval. No money moves, booking is made or calendar entry is added.
+
+For everyday purchases, tap **Check purchase** and reply with a price such as `49,95`. Try another amount or save the idea for later. **I bought it** opens a prefilled form behind WorkOS. Check the amount and confirm on the board only after buying. Unsaved replies and purchase links expire after 15 minutes. A saved board option remains available.
+
+| Shortcut | What happens |
+| --- | --- |
+| `/start` or `/help` | Open the planning menu. |
+| `/board` | Get the phone link. |
+| `/afford 49,95` | Preview a purchase without logging it. |
+| `/idea Weekend away` | Add an unfunded card immediately. |
+| `/holiday 1200 2027-04-30 2027-05-08 2027-05-15` | Try a €1,200 total, final payment by 30 April and travel from 8 to 15 May. |
+| `/goals`, `/finances` or `/decide` | See goals, monthly spending room or open decisions and recent saved trips. |
+| `/next` or `/dates 2027-05-08 2027-05-15` | Check the next event or an inclusive date range. |
+| `/ask Can we buy headphones for €80?` | Ask a question in words. |
+| `/notifications` or `/stop` | Both must opt in for board alerts. Either person can pause them. A membership change clears consent. Payday checks run while awake. There is no scheduled wake. |
+
+Both partners see amounts, goal titles and event previews. The [administrator bot receives ordinary messages](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) in this dedicated group. Huisie checks that only the two partners and the bot are present. It ignores forwarded messages. OpenAI can process group messages, voice transcripts and photos even if Huisie stays quiet. Deepgram transcribes voice notes. Keep unrelated private information out of the group and crop booking details before sending.
+
+For an automatic reply, Huisie uses up to six recent messages from the last two minutes, plus the active planning preview. It encrypts temporary context and excludes it from board backups. A direct reply can quote an older message. Telegram retains its own chat history. The ledger and forecast stay in Huisie. Structured commands with figures work without AI. `/stop` pauses opt-in alerts only.
+
+Grant the household account read access only. Huisie Home requests [calendar.events.readonly](https://developers.google.com/workspace/calendar/api/auth) and blocks writes. It hides private event titles. Use separate identities for Home and rehearsal.
+
+## WorkOS sign-in
+
+Use [hosted AuthKit passkeys](https://workos.com/docs/authkit/passkeys). Settle on the AuthKit domain before enrolling anyone. A change of domain requires new passkeys. Enable passkey sign-up and sign-in with [email verification](https://workos.com/docs/authkit/email-verification). Email verification is separate from Magic Auth, which would allow repeated email-code sign-ins. Keep Magic Auth, passwords, social login and SSO disabled on a dedicated household environment. Leave other apps’ policies alone on a shared environment. Huisie rejects every authentication result except a verified, non-impersonated `Passkey` session. Hosted AuthKit controls the order of enrolment screens.
+
+Use the exact HTTPS board origin as `APP_URL`. Register these URLs in the correct [WorkOS application](https://workos.com/docs/authkit/applications), replacing the sample origin for a different installation.
+
+| WorkOS setting | Value |
+| --- | --- |
+| Redirect URI | `https://home.example.org/auth/workos/callback` |
+| Sign-out return URL | `https://home.example.org/plan` |
+| Sign-in endpoint, if required | `https://home.example.org/auth/workos` |
+
+For a new installation, `deploy/home.py init` asks for the public client ID and the two partner emails. For an existing installation, run `python3 -B deploy/home.py workos` once if `~/.config/huisie/production/workos.json` is missing. This owner-only file holds `WORKOS_CLIENT_ID`, `HUISIE_EMAIL_A` and `HUISIE_EMAIL_B`. Keep it outside the repository. The server uses the official WorkOS SDK with PKCE and a one-use ten-minute login attempt. It needs no WorkOS administration key. The server checks the signed session on every request and refreshes it within the original time limit. Credentials stay in the encrypted server session. Keep callback query strings out of proxy logs.
+
+For [keyless AuthKit](https://workos.com/docs/reference/authkit/authentication/get-authorization-url#pkce), omit `client_secret` entirely on both code exchange and refresh. WorkOS rejects an empty value with HTTP 422. When updating the SDK, run the WorkOS tests in `tests/home.rs` and check a real passkey sign-in. Never log the callback query, session contents, or provider response body.
+
+Run the WorkOS check below before stopping a working installation. It verifies WorkOS accepts the callback for both flows. Separately confirm the hosted UI offers passkeys and check the sign-out return URL. The upgrade retires device codes and existing sessions and removes old digests from the active Sprite settings. After the switch, verify both partners can sign in, see their own name and sign out. Retire the obsolete operator key files after successful verification. Keep the installation and recovery keys.
+
+Each partner slot is pinned to the WorkOS user ID and client after the first successful login. Backups preserve those bindings. A changed email or recreated user must be reviewed by the operator. Renaming a partner on the board never transfers access. For another project, register its own callback and sign-out URLs, choose its own account permissions and keep its session keys separate.
+
+## Operate the household Sprite
+
+These commands maintain an **already provisioned** Sprite. For a fresh test, start with the [local installation](#local-installation-on-a-mac) or the [fictional rehearsal](deployment.md). The operator checks both the name and a private binding. The example uses the Fly personal organisation and a Sprite named `huisie`. A matching name alone cannot select a Sprite.
+
+Use the operator Mac with the existing Fly login, Docker image and protected `~/.config/huisie/production/` directory. The private `sprite.json` binds the expected ID, organization, name and HTTPS origin. The operator requires labels `app:huisie` and `env:home`. The two services use the same release and persistent database. Keep the hosted marker in place to prevent a second active board.
+
+```sh
+export ORG=personal SPRITE=huisie
+python3 -B deploy/home_sprite.py check
+python3 -B deploy/home_sprite.py backup
+```
+
+**Backups are manual.** Run the Sprite backup after the first plan, regularly and before changes. It exports an encrypted SQLite snapshot to the Mac and verifies a restore offline. Keep the recovery key separate from encrypted copies. See [recovery](#updates-recovery-and-deletion) below.
+
+For an update, pause edits and use a clean, reviewed commit. Stage once per commit. Stop on any failure. The operator verifies the private database and provider access before publishing and checks both service revisions. The webhook stays registered across updates. Avoid sending commands during maintenance.
+
+```sh
+export ORG=personal SPRITE=huisie
+docker buildx build --platform linux/amd64 --load -f deploy/Dockerfile --build-arg REVISION=$(git rev-parse HEAD) -t huisie-1:home .
+python3 -B deploy/home_sprite.py workos
+python3 -B deploy/home_sprite.py stage
+python3 -B deploy/home_sprite.py backup
+python3 -B deploy/home_sprite.py stop
+python3 -B deploy/home_sprite.py upgrade
+python3 -B deploy/home_sprite.py start
+python3 -B deploy/home_sprite.py publish
+python3 -B deploy/home_sprite.py check
+```
+
+After first publication or when changing the Telegram menu, run `python3 -B deploy/home_sprite.py attach`. This checks webhook ownership, preserves queued updates, registers [button callbacks](https://core.telegram.org/bots/api#callbackquery) and installs commands for the private group only. It sends no chat message.
+
+Keep the Sprite private if a check fails. Preserve the database and verify the active release before retrying. `install` is for an empty target only. Never reseed or replay the rehearsal enrolment. After a successful release, check both sign-ins, calendar previews, the Telegram webhook owner and the pending update count. The public site exposes the sign-in page and its assets. Unsigned household reads return 401 and unsigned webhook requests return 403.
+
+## Local installation on a Mac
+
+Use a clean checkout, Docker with BuildKit, Python 3 and an existing Herd installation with local TLS. The image is Linux AMD64, including on Apple Silicon. The build context is allowlisted. No local secrets, financial data, test fixtures or AI provider files are copied in.
+
+```sh
+docker buildx build --platform linux/amd64 --load -f deploy/Dockerfile --build-arg REVISION=$(git rev-parse HEAD) -t huisie-1:home .
+python3 -B deploy/home.py init --a 'Partner A' --b 'Partner B'
+herd proxy huisie-home http://127.0.0.1:18947 --secure
+python3 -B deploy/home.py start
+python3 -B deploy/home.py check
+curl --noproxy '*' -sS -o /dev/null -w '%{http_code}\n' https://huisie-home.test/plan/household
+python3 -B deploy/home.py backup
+```
+
+Choose names on the initial `init` or in Settings. Create the proxy once on an unused hostname. [The local board](https://huisie-home.test/plan) is Mac-only. Never bypass a TLS warning. Expect the sign-in page at `/plan`, 401 for unsigned household data and 403 for an unsigned webhook. The app binds to loopback through the local proxy. Keep the computer, Docker access and disk encryption protected. The SQLite database is private to the service account on its mounted volume. The live file relies on host disk encryption.
+
+If Herd Studio injects a development script, exclude only this site before signing in. In Herd’s Nginx configuration for `huisie-home.test`, add `sub_filter '<head>' '<head>';` under `location /` before `proxy_pass` to [override inherited filters](https://nginx.org/en/docs/http/ngx_http_sub_module.html#sub_filter). Run `herd restart nginx -n` and check that the sign-in page loads no `/herd-studio/` resources. Repeat the check if Herd regenerates the proxy.
+
+Keep `~/.config/huisie/production/` private. Preserve `settings.json`, `workos.json` and `recovery.agekey` separately in a secure recovery location. Anyone with the recovery key and a backup can read the entire household.
+
+**Lost device.** In Settings choose **Sign out my devices**. This invalidates only your own Huisie sessions. Sessions expire after two hours idle or at most one day. Have the WorkOS operator revoke the lost passkey and outstanding WorkOS sessions. Recover the same WorkOS account using trusted devices or administrator-assisted recovery. Keep the user ID binding intact. An email verification code by itself cannot restore board access.
+
+## Optional providers for a separate installation
+
+The board works independently. Configure providers in a private terminal. No credentials belong in chat. The production scripts check against the rehearsal settings stored on the same Mac.
+
+- **Google Calendar.** Create a separate service account with the Calendar API enabled. Share only a dedicated secondary household calendar with **See all event details**. Give the rehearsal identity no access to this calendar. Keep the JSON outside the repository with mode 0600. Run `python3 -B deploy/home.py calendar`. The private board uses [calendar.events.readonly](https://developers.google.com/workspace/calendar/api/auth) and checks for a reader role. Check a busy date, a free date and a private event. An unreadable calendar shows unknown availability. Event titles are shown on request on the signed-in board. Private events hide their titles.
+- **Telegram.** Requires a publicly reachable HTTPS board. Create a different privacy-mode bot and a separate private group with only the two partners and the bot. Keep the bot a regular member. Run `python3 -B deploy/home.py telegram` and follow the two account prompts. After deploying and verifying the new settings, run `python3 -B deploy/host.py attach` to register the webhook. [Member checks can fail for a regular bot](https://core.telegram.org/bots/api#getchatmember). If so, leave alerts off. Sign-in remains independent. Each partner can use `/board` for the generic link. Both send `/notifications` to opt in to review and optional payday prompts. Either can use `/stop`. Membership changes clear consent. A notice may be skipped if delivery is uncertain. Check Decisions directly. Avoid sending financial details to the bot.
+- With the agent disabled, Telegram handles board links and optional alerts only. No AI or speech keys are required. The bot cannot log in, approve a decision or write an event.
+
+After adding credentials, replace the service and run the matching check. Reuse a saved file only for the same provider identity. To disconnect, stop the relevant service, revoke its access with the provider and remove its private configuration. Remove corresponding Fly secrets as well when hosted.
+
+## Updates, recovery and deletion
+
+For a local update, run `backup`, rebuild the image above from the reviewed commit and replace only the local container. Keep its named volume.
+
+```sh
+docker stop huisie-home
+docker rm huisie-home
+python3 -B deploy/home.py start
+python3 -B deploy/home.py check
+```
+
+Use `deploy/home_sprite.py backup` for a live Sprite or `deploy/home.py backup` for a local installation. Each takes a consistent SQLite snapshot, removes sessions, chat context and pending alerts, clears Telegram opt-ins, encrypts it with age and proves it can be restored in a disposable network-disabled container. Backups are in `~/.config/huisie/production/backups/`. Move copies to secure storage off this Mac, separate from the recovery key. Unbacked changes can be lost. **Download current board** gives a readable JSON snapshot for your records. Keep it private. Only the encrypted database backup can restore the full history.
+
+Use `python3 -B deploy/home.py verify --file "<backup path>"` to check a backup. For local recovery, stop and remove the container, then run `python3 -B deploy/home.py recover --file "<backup path>"`. Recovery selects a new volume only after verification and preserves the old one. Run `start` and `check`, sign in again and compare balances, goals and votes before resuming entries. Re-enable notifications only after both people agree.
+
+For a full deletion, agree together on retention and any final export. Stop the service, detach the webhook, revoke provider credentials and identify the exact private volumes, snapshots, configuration files and exported copies. Delete only the confirmed household copies, including those in backup storage and password managers. Rehearsal and external Google or Telegram records are separate. No end-user bulk erase is exposed on the board.
+
+## Alternative host for a new installation on Fly Machines
+
+Hosting on Fly starts [recurring charges](https://docs.fly.io/about/pricing). Use the operator's personal organization and agree the cost before creating anything. The [configuration](../deploy/home.fly.toml) requests one Frankfurt machine and one volume. A single machine can be unavailable during maintenance. [Fly Volumes](https://docs.fly.io/volumes/overview) store data locally to the machine. Keep verified encrypted backups elsewhere.
+
+**First handoff only.** Start from the verified local installation. Use a clean, reviewed build. The target name is derived from this installation. The helper accepts only that app in the personal organization. It never uses the rehearsal Sprite. Do this during a pause in editing. The first release waits for a verified database. Keep the local service as the only active board until you deliberately stop it.
+
+```sh
+app=$(python3 -B deploy/host.py name)
+fly apps create "$app" --org personal
+fly volumes create home_data --app "$app" --region fra --size 1 --count 1
+python3 -B deploy/host.py stage
+fly deploy . --config deploy/home.fly.toml --app "$app" --local-only --ha=false --strategy immediate --build-arg REVISION=$(git rev-parse HEAD) --env HUISIE_WAIT_FOR_RESTORE=true --detach
+fly status --app "$app"
+```
+
+Confirm the single machine has started in `fra` and the dedicated volume is attached. Stop only the local production service. The handoff creates and verifies a final encrypted backup, sends the snapshot over Fly SSH and refuses to replace existing data. The recovery key stays on the operator's Mac.
+
+```sh
+docker stop huisie-home
+python3 -B deploy/host.py handoff
+python3 -B deploy/host.py check
+curl -sS -o /dev/null -w '%{http_code}\n' "https://$app.fly.dev/plan/household"
+python3 -B deploy/host.py backup
+```
+
+Check for 401 without a session, then sign in separately and verify the agreed totals, goals and votes before resuming entries. Keep the earlier local container stopped. If transfer fails, examine the target before restarting either service. Never allow edits on both. The waiting flag only delays startup when the installation marker is missing. Remove it with the next standard deployment. For subsequent releases use the same `app`, `stage` credentials only after changes and run the deploy command without `--env HUISIE_WAIT_FOR_RESTORE=true --detach`. Back up first. Check again afterwards.
+
+**On both phones**, use `https://<app>.fly.dev/plan`. Save **Huisie Home** through Safari's Share menu or Chrome's Add to Home screen. The shortcut holds just the board address. Verify the **Private home** mark before entering anything real. Keep a different name for the rehearsal shortcut.
+
+To return to local operation after hosting, first stop edits, take and verify a fresh hosted backup, stop the remote service and prevent it restarting. Preserve the remote volume. Only after confirming the hosted service is offline, remove the stopped local container, move the local `hosted.json` marker aside and use the local recovery procedure. Do not start the old database. Review [provider storage and billing](https://docs.fly.io/about/pricing) before retiring resources.

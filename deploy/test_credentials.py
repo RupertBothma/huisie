@@ -22,7 +22,7 @@ class Enrollment(unittest.TestCase):
                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=b"404:fixture")) as read, \
                 mock.patch.object(c, "discover", return_value={"TELEGRAM_BOT_TOKEN": "404:fixture"}) as discover:
             data = c.collect("telegram")
-            discover.assert_called_once_with("404:fixture", interactive=True)
+            discover.assert_called_once_with("404:fixture", interactive=True, home=False)
             self.assertEqual(data["TELEGRAM_BOT_TOKEN"], ref)
             self.assertEqual(read.call_args.args[0], ["op", "read", ref, "--no-newline"])
             read.return_value.returncode = 1
@@ -61,8 +61,9 @@ class Enrollment(unittest.TestCase):
         a = marker("start", 10)
         b = marker("partner", 20)
         self.assertEqual(c.pair([{}, b, a, a], "HuisieBot"), (-44, 10, 20))
+        self.assertEqual(c.pair([a, marker("partner", 10), b], "HuisieBot"), (-44, 10, 20))
         for bad in ([a], [a, marker("partner", 10)], [a, marker("partner", 20, -45)],
-                    [a, b, marker("start", 30)], [a, marker("partner", 20, 45)]):
+                    [a, b, marker("start", 30)], [a, b, marker("partner", 30)], [a, marker("partner", 20, 45)]):
             with self.assertRaises(c.Stop):
                 c.pair(bad, "HuisieBot")
         for field in ({"sender_chat": {}}, {"from": {"id": 20, "is_bot": True}},

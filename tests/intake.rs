@@ -520,8 +520,8 @@ async fn structured_provider_contract(_app: Application) -> laravel::Result<()> 
     let branches = body["text"]["format"]["schema"]["properties"]["requests"]["items"]["anyOf"]
         .as_array()
         .unwrap();
-    assert_eq!(branches.len(), 14);
-    for kind in ["find_receipts", "hold", "limit", "why"] {
+    assert_eq!(branches.len(), 16);
+    for kind in ["find_receipts", "hold", "limit", "why", "next_event", "plan"] {
         assert!(branches.iter().any(|b| b["properties"][kind].is_object()));
     }
     for branch in branches {

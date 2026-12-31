@@ -12,6 +12,8 @@ pub struct Sentry {
 }
 
 pub struct Huisie {
+    pub(crate) home: Option<Home>,
+    pub(crate) authkit: Option<AuthKit>,
     pub fictional: bool,
     pub demo_offset_seconds: Option<i64>,
     pub telegram: Option<Telegram>,
@@ -24,6 +26,85 @@ pub struct Huisie {
     openai_placeholder: bool,
     testing: bool,
     test_port: Option<u16>,
+}
+
+pub(crate) struct Home {
+    pub agent: bool,
+    pub transferred: bool,
+    pub names: [String; 2],
+    secure: bool,
+    integrations_valid: bool,
+}
+
+pub(crate) struct AuthKit {
+    pub client: workos::Client,
+    pub emails: [String; 2],
+    pub password: String,
+    pub origin: String,
+}
+
+impl AuthKit {
+    fn from_env(config: &Config, env: &Env, testing: bool) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let id = env.get::<String>("WORKOS_CLIENT_ID")?;
+        let emails = [
+            env.get::<String>("HUISIE_EMAIL_A")?,
+            env.get::<String>("HUISIE_EMAIL_B")?,
+        ];
+        let key = config.app.key.as_deref()?;
+        let origin = client::reqwest::Url::parse(&config.app.url).ok()?;
+        if !id.strip_prefix("client_").is_some_and(safe_token)
+            || emails[0].eq_ignore_ascii_case(&emails[1])
+            || emails.iter().any(|email| {
+                email.len() > 254
+                    || !email.bytes().all(|b| b.is_ascii_graphic())
+                    || !email.split_once('@').is_some_and(|(local, domain)| {
+                        !local.is_empty()
+                            && !domain.contains('@')
+                            && domain.contains('.')
+                            && !domain.starts_with('.')
+                            && !domain.ends_with('.')
+                    })
+            })
+            || key.len() < 32
+            || !(origin.scheme() == "https"
+                || (origin.scheme() == "http" && matches!(origin.host_str(), Some("localhost" | "127.0.0.1"))))
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            return None;
+        }
+        let http = client::reqwest::Client::builder()
+            .no_proxy()
+            .redirect(client::reqwest::redirect::Policy::none())
+            .retry(client::reqwest::retry::never())
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .ok()?;
+        let mut builder = workos::Client::builder()
+            .transport(std::sync::Arc::new(workos::transport::ReqwestTransport::from_client(
+                http,
+            )))
+            .client_id(&id)
+            .max_retries(0);
+        if testing && let Some(port @ 1..) = env.get::<u16>("HUISIE_TEST_WORKOS_PORT") {
+            builder = builder.base_url(format!("http://127.0.0.1:{port}"));
+        }
+        use std::fmt::Write;
+        let mut password = String::with_capacity(64);
+        for byte in Sha256::digest(format!("huisie.workos.session:{id}:{key}")) {
+            write!(password, "{byte:02x}").expect("writing to a string");
+        }
+        Some(Self {
+            client: builder.build(),
+            emails,
+            password,
+            origin: origin.origin().ascii_serialization(),
+        })
+    }
 }
 
 pub(crate) struct Pi {
@@ -75,6 +156,7 @@ pub struct Telegram {
     pub b: i64,
     pub bot_id: i64,
     pub username: Option<String>,
+    pub(crate) demo_admin: bool,
     pub(crate) client: client::Client,
     pub(crate) secret: String,
     pub(crate) endpoint: String,
@@ -128,24 +210,107 @@ pub(crate) fn configure(config: &mut Config, env: &Env) {
         })
     };
     let calendar = GoogleCalendar::from_env(config, env, testing, test_port);
+    let telegram = Telegram::from_env(env, test_port);
+    let agent = env.get::<bool>("HUISIE_HOME_AGENT") == Some(true);
+    let transferred = env.get::<bool>("HUISIE_HOME_TRANSFER") == Some(true);
+    let home = env.get::<bool>("HUISIE_HOME").unwrap_or(false).then(|| Home {
+        agent,
+        transferred,
+        names: [
+            env.get("HUISIE_NAME_A").unwrap_or_else(|| "Partner A".to_owned()),
+            env.get("HUISIE_NAME_B").unwrap_or_else(|| "Partner B".to_owned()),
+        ],
+        secure: !fictional
+            && (!agent || telegram.is_some())
+            && (testing || (!agent && !transferred) || sprite)
+            && env.get::<String>("HUISIE_FICTIONAL_DATABASE_URL").is_none()
+            && env.get::<bool>("HUISIE_DEMO_BOT_ADMIN") != Some(true)
+            && (testing
+                || (mode.as_deref() == Some("production")
+                    && env.get::<bool>("APP_DEBUG") == Some(false)
+                    && env
+                        .get::<String>("APP_URL")
+                        .and_then(|url| client::reqwest::Url::parse(&url).ok())
+                        .is_some_and(|url| {
+                            url.scheme() == "https"
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                                && url
+                                    .host_str()
+                                    .is_some_and(|host| !sprite || host.ends_with(".sprites.app"))
+                                && url.path() == "/"
+                                && url.query().is_none()
+                                && url.fragment().is_none()
+                        })
+                    && env.get::<String>("SESSION_DRIVER").as_deref() == Some("database")
+                    && env.get::<String>("SESSION_DOMAIN").is_none()
+                    && env.get::<bool>("SESSION_ENCRYPT") == Some(true)
+                    && env.get::<bool>("SESSION_SECURE_COOKIE") == Some(true)
+                    && (1..=120).contains(&env.get::<i64>("SESSION_LIFETIME").unwrap_or(120))
+                    && config.database.default == "sqlite")),
+        integrations_valid: (telegram
+            .as_ref()
+            .is_some_and(|tg| tg.username.as_deref().is_some_and(safe_token) && (testing || tg.secret.len() >= 32))
+            || [
+                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_CHAT_ID",
+                "PARTNER_A_ID",
+                "PARTNER_B_ID",
+                "TELEGRAM_WEBHOOK_SECRET",
+                "TELEGRAM_BOT_USERNAME",
+            ]
+            .iter()
+            .all(|key| env.get::<String>(key).is_none()))
+            && (calendar.is_some()
+                || (env.get::<String>("GOOGLE_CALENDAR_ID").is_none()
+                    && env.get::<String>("GOOGLE_APPLICATION_CREDENTIALS").is_none())),
+    });
+    let private = home.is_some();
     config.set(Huisie {
+        home,
+        authkit: AuthKit::from_env(config, env, testing),
         calendar,
-        pi: Pi::from_env(env, testing, fictional, test_port),
+        pi: if private {
+            None
+        } else {
+            Pi::from_env(env, testing, fictional, test_port)
+        },
         fictional,
         testing,
         test_port,
-        deepgram,
-        photo_dir: env.get("HUISIE_PHOTO_DIR"),
+        deepgram: if private && !agent { None } else { deepgram },
+        photo_dir: if private { None } else { env.get("HUISIE_PHOTO_DIR") },
         sprite_path: sprite.then(|| env.get("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into())),
         openai_gateway: env.get::<String>("OPENAI_BASE_URL").filter(|base| !base.is_empty()),
         openai_placeholder: env.get::<String>("OPENAI_API_KEY").as_deref() == Some("sprites"),
         demo_offset_seconds: env.get("HUISIE_DEMO_OFFSET_SECONDS"),
-        telegram: Telegram::from_env(env, test_port),
+        telegram,
     });
 }
 
 impl Huisie {
     pub(crate) fn validate(&self) -> laravel::Result<()> {
+        if let Some(home) = &self.home
+            && (!home.secure
+                || !home.integrations_valid
+                || self.authkit.is_none()
+                || !crate::household::valid_names(&home.names[0], &home.names[1]))
+        {
+            return Err(laravel::Error::msg(
+                "Check private household configuration, WorkOS, integrations and session settings",
+            ));
+        }
+        let rehearsal = self.fictional
+            && if self.testing {
+                self.test_port.is_some()
+            } else {
+                self.sprite_path.is_some()
+            };
+        if self.telegram.as_ref().is_some_and(|tg| tg.demo_admin) && !rehearsal {
+            return Err(laravel::Error::msg(
+                "An admin bot requires the fictional Sprite rehearsal or a test fixture",
+            ));
+        }
         if self.openai_gateway.is_some() != self.openai_placeholder
             || self.openai_gateway.as_deref().is_some_and(|url| {
                 self.sprite_path.is_none()
@@ -170,7 +335,9 @@ impl Huisie {
                 .and_then(|seconds| laravel::time::Timestamp::from_second(seconds).ok())
                 .ok_or_else(|| laravel::Error::msg("Demo time is out of range"))?;
         }
-        if self.test_port.is_some() && (!self.testing || !self.fictional || self.test_port == Some(0)) {
+        if self.test_port.is_some()
+            && (!self.testing || (!self.fictional && self.home.is_none()) || self.test_port == Some(0))
+        {
             return Err(laravel::Error::msg(
                 "The Telegram fixture requires a test port and a designated test database",
             ));
@@ -218,6 +385,7 @@ impl Telegram {
             b,
             bot_id,
             username,
+            demo_admin: env.get::<bool>("HUISIE_DEMO_BOT_ADMIN") == Some(true),
             client: private_client(),
             secret,
             endpoint: format!("{base}/bot{token}"),

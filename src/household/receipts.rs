@@ -133,7 +133,7 @@ pub async fn file_receipt(scope: &Scope, draft_id: i64, existing_expense: Option
     confirm(scope, target, action).await?.ok_or_else(unavailable)
 }
 
-fn purchase(intent: &Intent) -> Option<Purchase> {
+fn purchase(intent: &Intent) -> Option<(Purchase, &str)> {
     let Intent::Receipt {
         total: Some(total),
         date: Some(date),
@@ -149,17 +149,20 @@ fn purchase(intent: &Intent) -> Option<Purchase> {
     if *total <= 0
         || !valid_date(date)
         || currency != "EUR"
-        || category != "groceries"
+        || !matches!(category.as_str(), "groceries" | "personal")
         || !checks.uncertain.is_empty()
         || items.join(", ").encode_utf16().count() > 2500
     {
         return None;
     }
-    Some(Purchase {
-        amount: *total,
-        date: date.clone(),
-        shop: Some(merchant(shop.clone())?),
-    })
+    Some((
+        Purchase {
+            amount: *total,
+            date: date.clone(),
+            shop: Some(merchant(shop.clone())?),
+        },
+        category,
+    ))
 }
 
 #[derive(db::FromRow)]
@@ -173,18 +176,21 @@ fn shop_key(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
-async fn similar(scope: &Scope, purchase: &Purchase) -> Result<Vec<Match>> {
+async fn similar(scope: &Scope, purchase: &Purchase, category: &str) -> Result<Vec<Match>> {
     let shop = shop_key(purchase.shop.as_deref().ok_or_else(unavailable)?);
     let mut candidates = db::query!(
         "SELECT e.id,coalesce(r.shop,e.shop) AS shop,r.id IS NULL AS can_attach
          FROM confirmed_expenses e LEFT JOIN receipts r
             ON r.chat_id=e.chat_id AND r.expense_id=e.id AND r.removed=0
          WHERE e.chat_id={scope.chat_id} AND e.on_date={purchase.date}
-            AND e.amount={purchase.amount} AND e.category='groceries' ORDER BY e.id DESC"
+            AND e.amount={purchase.amount} AND e.category={category} ORDER BY e.id DESC"
     )
     .select_as::<Match>()
     .await?;
-    candidates.retain(|candidate| candidate.shop.as_deref().is_none_or(|name| shop_key(name) == shop));
+    // Personal purchases are labelled by item, not by merchant. Ask which matching entry to attach.
+    if category == "groceries" {
+        candidates.retain(|candidate| candidate.shop.as_deref().is_none_or(|name| shop_key(name) == shop));
+    }
     Ok(candidates)
 }
 
@@ -209,8 +215,9 @@ async fn confirm(scope: &Scope, target: DraftRef, action: Action) -> Result<Opti
                 return Ok(None);
             }
             let intent: Intent = serde_json::from_str(&row.try_get::<String>("payload")?)?;
-            let purchase = purchase(&intent).ok_or_else(unavailable)?;
-            let matches = similar(scope, &purchase).await?;
+            let (purchase, category) = purchase(&intent).ok_or_else(unavailable)?;
+            let personal = category == "personal";
+            let matches = similar(scope, &purchase, category).await?;
             let current = match action {
                 Action::AttachReceipt(id) => matches.iter().any(|e| e.id == id && e.can_attach == 1),
                 Action::SaveReceipt { separate, reservation } => {
@@ -222,7 +229,7 @@ async fn confirm(scope: &Scope, target: DraftRef, action: Action) -> Result<Opti
                     } else {
                         true
                     };
-                    eligible && (separate || matches.is_empty())
+                    !personal && eligible && (separate || matches.is_empty())
                 }
                 _ => return Err(unavailable()),
             };
@@ -239,16 +246,20 @@ async fn confirm(scope: &Scope, target: DraftRef, action: Action) -> Result<Opti
             let Intent::Receipt { items, shop, .. } = intent else {
                 return Err(unavailable());
             };
-            Some((purchase, shop, serde_json::to_string(&items)?))
+            Some((purchase, shop, serde_json::to_string(&items)?, personal))
         } else {
             None
         };
         turn::consume(scope, target, action, async || {
-            let (purchase, shop, items) = validated.ok_or_else(unavailable)?;
+            let (purchase, shop, items, personal) = validated.ok_or_else(unavailable)?;
             let (id, replies) = if let Action::AttachReceipt(id) = action {
-                let (_, mut replies) = budget::result(scope, target, &purchase.date[..7], id).await?;
-                replies[0].parts.insert(0, Part::Receipt(Reply::Attached));
-                (id, replies)
+                if personal {
+                    (id, vec![reply(Reply::Attached)?])
+                } else {
+                    let (_, mut replies) = budget::result(scope, target, &purchase.date[..7], id).await?;
+                    replies[0].parts.insert(0, Part::Receipt(Reply::Attached));
+                    (id, replies)
+                }
             } else {
                 budget::save(scope, target, action, purchase).await?
             };
@@ -530,6 +541,7 @@ async fn page(scope: &Scope, index: i64, mut search: Search) -> Result<Reply> {
 #[derive(db::FromRow)]
 struct Record {
     expense_id: i64,
+    category: String,
     shop: String,
     on_date: String,
     amount: i64,
@@ -542,11 +554,12 @@ struct Record {
 impl Record {
     fn describe(&self) -> String {
         format!(
-            "{}{} · {} · {} · groceries · purchase #{}",
+            "{}{} · {} · {} · {} · purchase #{}",
             if self.undone == 1 { "Undone · " } else { "" },
             self.shop,
             self.on_date,
             euros(self.amount),
+            self.category,
             self.expense_id
         )
     }
@@ -554,7 +567,7 @@ impl Record {
 
 async fn record(scope: &Scope, id: i64) -> Result<Option<Record>> {
     db::query!(
-        "SELECT r.expense_id,r.shop,e.on_date,e.amount,r.removed,r.filename,r.digest,
+        "SELECT r.expense_id,r.shop,e.category,e.on_date,e.amount,r.removed,r.filename,r.digest,
             reversal.expense_id IS NOT NULL AS undone
          FROM receipts r JOIN expenses e ON e.chat_id=r.chat_id AND e.id=r.expense_id
          LEFT JOIN reversals reversal ON reversal.chat_id=e.chat_id AND reversal.expense_id=e.id
@@ -668,30 +681,48 @@ pub(super) async fn resolve(
                     "Too many items. Please edit the list.".into()
                 });
             }
-            if let Some(purchase) = purchase(&intent) {
-                let matches = similar(scope, &purchase).await?;
-                let separate = !matches.is_empty();
-                let save = |reservation| Action::SaveReceipt { separate, reservation };
-                if !separate {
-                    button(target, save(None), "Save");
-                } else {
-                    lines.push("A similar purchase is already recorded. Is this a separate purchase?".into());
-                    for entry in matches.iter().filter(|e| e.can_attach == 1).take(10) {
-                        button(
-                            target,
-                            Action::AttachReceipt(entry.id),
-                            &format!("Attach to existing expense #{}", entry.id),
+            if let Some((purchase, category)) = purchase(&intent) {
+                let matches = similar(scope, &purchase, category).await?;
+                if category == "personal" {
+                    if matches.iter().any(|e| e.can_attach == 1) {
+                        lines.push(
+                            "Check the amount and date, then choose the personal purchase to attach this to.".into(),
                         );
-                    }
-                    button(target, save(None), "Save as separate purchase");
-                }
-                for reservation in budget::reservations(scope, &purchase.date[..7]).await? {
-                    let label = if separate {
-                        "save as separate purchase"
+                        for entry in matches.iter().filter(|e| e.can_attach == 1).take(10) {
+                            let name = entry.shop.as_deref().unwrap_or("Purchase");
+                            button(
+                                target,
+                                Action::AttachReceipt(entry.id),
+                                &format!("Attach to #{} · {name}", entry.id),
+                            );
+                        }
                     } else {
-                        "save receipt"
-                    };
-                    button(target, save(Some(reservation.id)), &reservation.label(label));
+                        lines.push("No matching personal purchase without a receipt. Log it first on /board, then resend the photo.".into());
+                    }
+                } else {
+                    let separate = !matches.is_empty();
+                    let save = |reservation| Action::SaveReceipt { separate, reservation };
+                    if !separate {
+                        button(target, save(None), "Save");
+                    } else {
+                        lines.push("A similar purchase is already recorded. Is this a separate purchase?".into());
+                        for entry in matches.iter().filter(|e| e.can_attach == 1).take(10) {
+                            button(
+                                target,
+                                Action::AttachReceipt(entry.id),
+                                &format!("Attach to existing expense #{}", entry.id),
+                            );
+                        }
+                        button(target, save(None), "Save as separate purchase");
+                    }
+                    for reservation in budget::reservations(scope, &purchase.date[..7]).await? {
+                        let label = if separate {
+                            "save as separate purchase"
+                        } else {
+                            "save receipt"
+                        };
+                        button(target, save(Some(reservation.id)), &reservation.label(label));
+                    }
                 }
             } else if checks.uncertain.contains(&Field::Currency) {
                 lines.push("Only EUR receipts can be saved. Check the original currency.".into());
@@ -708,7 +739,7 @@ pub(super) async fn resolve(
                 return Ok(None);
             }
             "Reply with one field and its corrected value. Use Total, Shop, Date (YYYY-MM-DD), Currency (EUR), \
-             Category (groceries) or Items (comma-separated). You’ll see a fresh preview."
+             Category (groceries or personal) or Items (comma-separated). You’ll see a fresh preview."
                 .into()
         }
         Reply::Found { target, ref ids } => {

@@ -456,10 +456,14 @@ impl Household {
         for (actor, proofs) in [("a", 1), ("b", 2)] {
             let mut proof = message(self.update + 1, actor, "/verify");
             proof["message"]["reply_to_message"] = bot_message(prompt.id);
-            assert!(self.post(proof).await.is_none());
+            let reply = self.post(proof).await;
+            if proofs == 1 {
+                assert!(reply.is_none());
+            } else {
+                reply.expect("missing welcome").shows(&["both verified", "/next"]);
+            }
             assert_eq!(self.number("SELECT proof_a+proof_b FROM household").await, proofs);
         }
-        self.send("b", "/start").await.shows(&["both verified"]);
         let first = self.send("a", "/notifications").await;
         self.press("a", &first, "Enable for me").await.shows(&["after both"]);
         assert_eq!(self.number("SELECT opt_in_a+opt_in_b FROM household").await, 1);

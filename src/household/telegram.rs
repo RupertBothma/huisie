@@ -15,6 +15,7 @@ const SECRET_HEADER: &str = "x-telegram-bot-api-secret-token";
 #[serde(rename_all = "snake_case")]
 pub enum Input {
     Prepared(Vec<super::turn::ReplySpec>),
+    Verified,
     Command {
         text: String,
         reply_to: Option<i64>,
@@ -46,6 +47,19 @@ enum Update {
     Job(Input),
 }
 
+pub(super) enum Trigger {
+    Direct(Option<i64>),
+    Conversation(Option<Quote>),
+    Reaction,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Quote {
+    pub actor: i64,
+    pub source: i64,
+    pub input: Input,
+}
+
 // Request extraction loads JSON, so authenticate in middleware before entering the handler.
 #[middleware]
 pub async fn authenticate(request: Request, next: Next) -> Result<Response> {
@@ -70,6 +84,46 @@ pub async fn receive(request: Request) -> Result<Response> {
     let tg = config.section::<Huisie>().telegram.as_ref().or_abort(403)?;
     let body: Value = request.json()?;
     let update_id = body["update_id"].as_i64().filter(|id| *id > 0).or_abort(400)?;
+    if super::home::enabled() {
+        let message = &body["message"];
+        if membership_change(tg, &body) {
+            super::alerts::reset().await?;
+        } else if super::home::agent() && body.get("callback_query").is_some() {
+            if let Some((Some(sender), Update::Job(input @ Input::Callback { .. }))) = classify(tg, &body)
+                && let Input::Callback { id, data, message_id } = &input
+                && data.starts_with("h:")
+                && original(&body["callback_query"]["message"])
+                && body["callback_query"]["message"]["date"] != 0
+            {
+                let ack = json!({"method":"answerCallbackQuery","callback_query_id":id});
+                super::alerts::question(
+                    tg,
+                    update_id,
+                    sender,
+                    wall_now(),
+                    *message_id,
+                    input,
+                    Trigger::Direct(None),
+                )
+                .await?;
+                return Ok(Json(ack).into_response());
+            }
+        } else if in_group(tg, message)
+            && original(message)
+            && let Some(sender) = partner(tg, &message["from"])
+            && let Some(sent) = message["date"].as_i64()
+            && let Some(source) = message["message_id"].as_i64().filter(|v| *v > 0)
+        {
+            if super::home::agent()
+                && let Some((input, trigger)) = planning_message(tg, message)
+            {
+                super::alerts::question(tg, update_id, sender, sent, source, input, trigger).await?;
+            } else if let Some(text) = message["text"].as_str() {
+                super::alerts::command(tg, update_id, sender, sent, text).await?;
+            }
+        }
+        return Ok("".into_response());
+    }
     let source = body["message"]["message_id"].as_i64().filter(|id| *id > 0);
     // Telegram assigns update IDs across the entire bot, including other chats.
     let (actor, update) = classify(tg, &body).unwrap_or((None, Update::Ignored));
@@ -77,6 +131,152 @@ pub async fn receive(request: Request) -> Result<Response> {
         return Ok("".with_status(503));
     }
     Ok("".into_response())
+}
+
+fn original(message: &Value) -> bool {
+    [
+        "sender_chat",
+        "forward_origin",
+        "via_bot",
+        "is_automatic_forward",
+        "external_reply",
+    ]
+    .iter()
+    .all(|field| message.get(field).is_none())
+}
+
+// The link in Huisie’s saved reply can restore the board option after transient chat context expires.
+fn saved_option(tg: &Telegram, reply: &Value) -> Option<i64> {
+    bot_message(tg, reply)?;
+    let prefix = format!("{}#option-", laravel::url::to("/plan"));
+    reply["reply_markup"]["inline_keyboard"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .find_map(|button| button["url"].as_str()?.strip_prefix(&prefix)?.parse::<i64>().ok())
+}
+
+fn media_id(file: &Value) -> Option<String> {
+    let id = file["file_id"].as_str()?;
+    (!id.is_empty() && id.len() <= 512 && file["file_size"].as_u64().unwrap_or(0) <= MAX_MEDIA as u64)
+        .then(|| id.to_string())
+}
+
+fn wording(message: &Value) -> &str {
+    message["text"]
+        .as_str()
+        .or_else(|| message["caption"].as_str())
+        .unwrap_or_default()
+        .trim()
+}
+
+fn content(message: &Value, text: &str, reply_to: i64) -> Option<Input> {
+    if let Some(photos) = message["photo"].as_array() {
+        return Some(Input::Photo {
+            file_id: media_id(photos.last()?)?,
+            reply_to,
+            caption: Some(text.to_string()),
+        });
+    }
+    if !message["voice"].is_null() {
+        return Some(Input::Voice {
+            file_id: media_id(&message["voice"])?,
+            reply_to,
+        });
+    }
+    (!text.is_empty()).then(|| Input::Text {
+        text: text.into(),
+        reply_to,
+    })
+}
+
+fn planning_message(tg: &Telegram, message: &Value) -> Option<(Input, Trigger)> {
+    let bot = tg.username.as_deref()?;
+    let quoted = &message["reply_to_message"];
+    let reply = bot_message(tg, quoted);
+    let text = wording(message);
+    let first = text.split_whitespace().next().unwrap_or_default();
+    let (mention, text) = match first.strip_prefix('@') {
+        Some(name) => (Some(name.trim_end_matches([',', ':'])), text[first.len()..].trim()),
+        None => (None, text),
+    };
+    let partner_quote = reply.is_none() && !quoted.is_null();
+    if partner_quote && (!in_group(tg, quoted) || !original(quoted) || partner(tg, &quoted["from"]).is_none()) {
+        return None;
+    }
+    let direct = || Trigger::Direct(saved_option(tg, quoted));
+    let question = if first.starts_with('/') {
+        let cmd = match first.split_once('@') {
+            Some((cmd, name)) if name.eq_ignore_ascii_case(bot) => cmd,
+            Some(_) => return None,
+            None => first,
+        };
+        if !matches!(
+            cmd,
+            "/start"
+                | "/help"
+                | "/ask"
+                | "/idea"
+                | "/afford"
+                | "/holiday"
+                | "/dates"
+                | "/next"
+                | "/calendar"
+                | "/goals"
+                | "/decide"
+                | "/finances"
+        ) {
+            return None;
+        }
+        if cmd != "/ask" || (quoted.is_null() || reply.is_some()) && message["photo"].is_null() {
+            return Some((
+                Input::Command {
+                    text: format!("{cmd}{}", &text[first.len()..]),
+                    reply_to: reply,
+                },
+                direct(),
+            ));
+        }
+        text[first.len()..].trim()
+    } else if !text.is_empty() && message["photo"].is_null() && acknowledgement(text) {
+        // A reaction can close a pending exchange, even when it replies to a previous quote.
+        return Some((content(message, text, 0)?, Trigger::Reaction));
+    } else if reply.is_some() || mention.is_some_and(|name| name.eq_ignore_ascii_case(bot)) {
+        text
+    } else {
+        // Keep the new message and its direct quote distinct. Never follow a reply chain.
+        let quote = if partner_quote {
+            Some(Quote {
+                actor: if quoted["from"]["id"] == tg.a { 1 } else { 2 },
+                source: quoted["message_id"].as_i64().filter(|v| *v > 0)?,
+                input: content(quoted, wording(quoted), 0)?,
+            })
+        } else {
+            None
+        };
+        return Some((content(message, text, 0)?, Trigger::Conversation(quote)));
+    };
+
+    let input = if partner_quote && message["voice"].is_null() && message["photo"].is_null() {
+        let text = format!(
+            "Quoted household text: {}\nQuestion: {}",
+            json!(wording(quoted)),
+            question
+        );
+        content(quoted, &text, 0)?
+    } else {
+        content(message, question, reply.unwrap_or_default())?
+    };
+    Some((input, direct()))
+}
+
+fn acknowledgement(text: &str) -> bool {
+    let words = text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    matches!(
+        words.as_str(),
+        "" | "ok" | "okay" | "oké" | "thanks" | "thank you" | "dankie" | "dank je" | "bedankt"
+    )
 }
 
 fn in_group(tg: &Telegram, message: &Value) -> bool {
@@ -95,13 +295,16 @@ fn bot_message(tg: &Telegram, message: &Value) -> Option<i64> {
     message["message_id"].as_i64().filter(|id| *id > 0)
 }
 
-fn classify(tg: &Telegram, body: &Value) -> Option<(Option<i64>, Update)> {
+fn membership_change(tg: &Telegram, body: &Value) -> bool {
     let message = &body["message"];
-    if in_group(tg, &body["my_chat_member"])
+    in_group(tg, &body["my_chat_member"])
         || in_group(tg, &body["chat_member"])
         || (in_group(tg, message)
             && (message.get("new_chat_members").is_some() || message.get("left_chat_member").is_some()))
-    {
+}
+fn classify(tg: &Telegram, body: &Value) -> Option<(Option<i64>, Update)> {
+    let message = &body["message"];
+    if membership_change(tg, body) {
         return Some((None, Update::Membership));
     }
 
@@ -142,6 +345,13 @@ fn classify(tg: &Telegram, body: &Value) -> Option<(Option<i64>, Update)> {
         if text.trim() == "/verify" {
             return Some((actor, Update::Verify(reply_to?)));
         }
+        // Telegram sends admins every group message, including unrelated slash commands.
+        if tg.demo_admin
+            && !matches!(name, "/receipts" | "/board")
+            && !matches!(text.trim(), "/start" | "/calendar" | "/next" | "/notifications")
+        {
+            return None;
+        }
         return Some((actor, Update::Job(Input::Command { text, reply_to })));
     }
     let reply_to = reply_to?;
@@ -168,7 +378,7 @@ fn classify(tg: &Telegram, body: &Value) -> Option<(Option<i64>, Update)> {
 async fn record(tg: &Telegram, update_id: i64, actor: Option<i64>, source: Option<i64>, update: Update) -> Result<()> {
     let now = wall_now();
     let expires_at = now + 86_400;
-    let payload = match &update {
+    let mut payload = match &update {
         Update::Job(input) => Some(serde_json::to_string(input)?),
         _ => None,
     };
@@ -207,7 +417,7 @@ async fn record(tg: &Telegram, update_id: i64, actor: Option<i64>, source: Optio
         if !changed && (duplicate || (ignored && late)) {
             return Ok(());
         }
-        let gap = !late && previous.is_some_and(|id| id.checked_add(1) != Some(update_id));
+        let gap = !idle && !late && previous.is_some_and(|id| id.checked_add(1) != Some(update_id));
         if changed || gap || matches!(update, Update::Membership) {
             pause(tg, epoch).await?;
             epoch += 1;
@@ -215,7 +425,9 @@ async fn record(tg: &Telegram, update_id: i64, actor: Option<i64>, source: Optio
         if changed {
             db::query!(
                 tx,
-                "UPDATE household SET partner_a={tg.a},partner_b={tg.b},bot_id={tg.bot_id},opt_in_a=0,opt_in_b=0,
+                "UPDATE household SET name_a=CASE WHEN partner_a={tg.a} THEN name_a ELSE 'Partner A' END,
+                 name_b=CASE WHEN partner_b={tg.b} THEN name_b ELSE 'Partner B' END,names_version=names_version+1,
+                 partner_a={tg.a},partner_b={tg.b},bot_id={tg.bot_id},opt_in_a=0,opt_in_b=0,
                  last_update_id={previous},last_update_at={last_seen} WHERE chat_id={tg.chat_id}"
             )
             .update()
@@ -233,13 +445,17 @@ async fn record(tg: &Telegram, update_id: i64, actor: Option<i64>, source: Optio
             return Ok(());
         }
         if !late && let Update::Verify(message_id) = update {
-            db::query!(
+            let verified = db::query!(
                 tx,
-                "UPDATE household SET proof_a=proof_a OR {actor}={tg.a}, proof_b=proof_b OR {actor}={tg.b}
-                 WHERE chat_id={tg.chat_id} AND access_epoch={epoch} AND challenge_id={message_id} AND challenge_until>{now}"
+                "UPDATE household SET proof_a=proof_a OR {actor}={tg.a}, proof_b=proof_b OR {actor}={tg.b},
+                 challenge_until=NULL WHERE chat_id={tg.chat_id} AND access_epoch={epoch} AND challenge_id={message_id}
+                 AND NOT (proof_a AND proof_b) RETURNING proof_a AND proof_b AS complete"
             )
-            .update()
+            .update_returning()
             .await?;
+            if let Some(row) = verified && row.try_get::<i64>("complete")? == 1 {
+                payload = Some(serde_json::to_string(&Input::Verified)?);
+            }
         }
         // Retain a late update's ID for replay protection without dispatching the stale input.
         let payload = payload.as_deref().filter(|_| !late);
@@ -266,7 +482,7 @@ async fn pause(tg: &Telegram, epoch: i64) -> Result<()> {
     Ok(())
 }
 
-pub const SETUP_PROMPT: &str = "Both partners, please reply to this message with /verify within 15 minutes.";
+pub const SETUP_PROMPT: &str = "Each of you only needs to verify once. Reply here with /verify whenever you’re ready. I’ll let you know when you’re both set.";
 
 pub async fn bind_challenge(scope: &Scope, message_id: i64) -> Result<bool> {
     let config = laravel::config();
@@ -276,9 +492,8 @@ pub async fn bind_challenge(scope: &Scope, message_id: i64) -> Result<bool> {
     if !scope.matches(tg) || message_id <= 0 {
         return Ok(false);
     }
-    let expires = wall_now() + 15 * 60;
     let bound = db::query!(
-        "UPDATE household SET challenge_id={message_id},challenge_until={expires},proof_a=0,proof_b=0
+        "UPDATE household SET challenge_id={message_id},challenge_until=NULL
         WHERE chat_id={scope.chat_id} AND access_epoch={scope.access_epoch} AND bot_id={tg.bot_id}
           AND partner_a={tg.a} AND partner_b={tg.b} AND NOT (proof_a AND proof_b)
           AND (challenge_id IS NULL OR challenge_id < {message_id})"
@@ -295,6 +510,9 @@ impl Scope {
 
     /// Check inside the write transaction after verify_group has run outside it.
     pub async fn is_current(&self) -> Result<bool> {
+        if super::home::enabled() {
+            return super::home::current(self).await;
+        }
         let config = laravel::config();
         let Some(tg) = config.section::<Huisie>().telegram.as_ref() else {
             return Ok(false);
@@ -317,13 +535,22 @@ impl Scope {
     }
 }
 
-pub(super) async fn setup_epoch(tg: &Telegram) -> Result<Option<i64>> {
-    db::query!(
-        "SELECT access_epoch FROM household WHERE chat_id={tg.chat_id} AND bot_id={tg.bot_id}
+pub(super) async fn setup(tg: &Telegram) -> Result<Option<(i64, &'static str)>> {
+    let row = db::query!(
+        "SELECT access_epoch,proof_a OR proof_b AS started FROM household WHERE chat_id={tg.chat_id} AND bot_id={tg.bot_id}
          AND partner_a={tg.a} AND partner_b={tg.b} AND NOT (proof_a AND proof_b)"
     )
-    .scalar()
-    .await
+    .select_one()
+    .await?;
+    row.map(|row| {
+        let prompt = if row.try_get::<i64>("started")? == 1 {
+            "One partner is already verified. Only the other partner needs to reply here with /verify."
+        } else {
+            SETUP_PROMPT
+        };
+        Ok((row.try_get("access_epoch")?, prompt))
+    })
+    .transpose()
 }
 
 pub(super) async fn proven_epoch(tg: &Telegram) -> Result<Option<i64>> {
@@ -343,17 +570,42 @@ pub async fn verify_group() -> Result<Option<i64>> {
     let Some(epoch) = proven_epoch(tg).await? else {
         return Ok(None);
     };
-    if !members_present(tg).await {
+    if !members_present(tg).await? {
         pause(tg, epoch).await?;
         return Ok(None);
     }
     Ok(proven_epoch(tg).await?.filter(|current| *current == epoch))
 }
 
-pub(crate) async fn members_present(tg: &Telegram) -> bool {
-    let Some(bot) = call(tg, "getMe", json!({})).await else {
-        return false;
-    };
+#[derive(Debug, thiserror::Error)]
+#[error("Telegram membership check temporarily unavailable")]
+pub(super) struct MembershipUnavailable;
+
+async fn membership_lookup(tg: &Telegram, method: &'static str, params: Value) -> Result<Value> {
+    let (status, mut body) = request(tg, method, params).await.ok_or(MembershipUnavailable)?;
+    if matches!(status, 408 | 429 | 500..=599) || matches!(body["error_code"].as_u64(), Some(408 | 429 | 500..=599)) {
+        return Err(MembershipUnavailable.into());
+    }
+    Ok(if status == 200 && body["ok"] == true {
+        body["result"].take()
+    } else {
+        Value::Null
+    })
+}
+
+async fn private_group(tg: &Telegram) -> Result<bool> {
+    let chat = membership_lookup(tg, "getChat", json!({"chat_id":tg.chat_id})).await?;
+    Ok(chat["id"] == tg.chat_id
+        && matches!(chat["type"].as_str(), Some("group" | "supergroup"))
+        && chat.get("username").is_none()
+        && chat
+            .get("active_usernames")
+            .is_none_or(|names| names.as_array().is_some_and(Vec::is_empty))
+        && chat.get("is_forum").is_none_or(|flag| flag == false))
+}
+
+pub(crate) async fn members_present(tg: &Telegram) -> Result<bool> {
+    let bot = membership_lookup(tg, "getMe", json!({})).await?;
     if bot["id"] != tg.bot_id
         || bot["is_bot"] != true
         || bot["can_read_all_group_messages"] != false
@@ -362,31 +614,32 @@ pub(crate) async fn members_present(tg: &Telegram) -> bool {
                 .as_str()
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
         })
-        || call(tg, "getChatMemberCount", json!({"chat_id":tg.chat_id})).await != Some(json!(3))
+        || membership_lookup(tg, "getChatMemberCount", json!({"chat_id":tg.chat_id})).await? != 3
+        || (super::home::enabled() && !private_group(tg).await?)
     {
-        return false;
+        return Ok(false);
     }
     for id in [tg.bot_id, tg.a, tg.b] {
-        let Some(member) = call(tg, "getChatMember", json!({"chat_id":tg.chat_id,"user_id":id})).await else {
-            return false;
-        };
+        let member = membership_lookup(tg, "getChatMember", json!({"chat_id":tg.chat_id,"user_id":id})).await?;
         let current = match member["status"].as_str() {
             Some("member") => true,
+            Some("administrator") if id == tg.bot_id && super::home::transferred() => true,
+            Some("administrator") if id == tg.bot_id && tg.demo_admin => private_group(tg).await?,
             _ if id == tg.bot_id => false,
             Some("administrator" | "creator") => true,
             Some("restricted") => member["is_member"] == true,
             _ => false,
         };
         if !current || member["user"]["id"] != id || member["user"]["is_bot"] != (id == tg.bot_id) {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 pub(super) async fn call(tg: &Telegram, method: &'static str, params: Value) -> Option<Value> {
-    let (success, mut body) = request(tg, method, params).await?;
-    (success && body["ok"] == true && !body["result"].is_null()).then(|| body["result"].take())
+    let (status, mut body) = request(tg, method, params).await?;
+    ((200..300).contains(&status) && body["ok"] == true && !body["result"].is_null()).then(|| body["result"].take())
 }
 
 pub(super) enum Media {
@@ -404,7 +657,14 @@ pub(super) async fn download(file_id: &str, media: Media) -> Result<Vec<u8>> {
     let config = laravel::config();
     let unavailable = || laravel::Error::msg("Media unavailable");
     let tg = config.section::<Huisie>().telegram.as_ref().ok_or_else(unavailable)?;
-    if file_id.is_empty() || file_id.len() > 512 || verify_group().await?.is_none() {
+    if file_id.is_empty() || file_id.len() > 512 {
+        return Err(unavailable());
+    }
+    if super::home::enabled() {
+        if !super::home::agent() || !members_present(tg).await? {
+            return Err(unavailable());
+        }
+    } else if verify_group().await?.is_none() {
         return Err(unavailable());
     }
     let file = call(tg, "getFile", json!({"file_id":file_id}))
@@ -464,7 +724,7 @@ pub(super) async fn download(file_id: &str, media: Media) -> Result<Vec<u8>> {
     .map_err(|_| unavailable())?
 }
 
-async fn request(tg: &Telegram, method: &'static str, params: Value) -> Option<(bool, Value)> {
+async fn request(tg: &Telegram, method: &'static str, params: Value) -> Option<(u16, Value)> {
     let response = tg
         .client
         .post(format!("{}/{method}", tg.endpoint))
@@ -472,7 +732,7 @@ async fn request(tg: &Telegram, method: &'static str, params: Value) -> Option<(
         .json(params)
         .await
         .ok()?;
-    Some((response.status().is_success(), response.json().ok()?))
+    Some((response.status().as_u16(), response.json().unwrap_or(Value::Null)))
 }
 
 pub(super) enum Delivery {
@@ -489,27 +749,42 @@ pub(super) async fn send(tg: &Telegram, params: Value, photo: Option<Vec<u8>>) -
             ("caption", params["text"].as_str().unwrap_or_default().into()),
             ("protect_content", "true".into()),
         ];
-        if let Some(keyboard) = params.get("reply_markup") {
-            fields.push(("reply_markup", keyboard.to_string()));
+        for key in ["reply_markup", "reply_parameters", "disable_notification"] {
+            if let Some(value) = params.get(key) {
+                fields.push((key, value.to_string()));
+            }
         }
-        tg.client
+        let timeline = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+        let (name, mime) = if timeline {
+            ("timeline.png", "image/png")
+        } else {
+            ("receipt.jpg", "image/jpeg")
+        };
+        let upload = tg
+            .client
             .post(format!("{}/sendPhoto", tg.endpoint))
             .redact_url()
             .attach(
                 "photo",
-                laravel::http::client::Attachment::from_data(bytes, "receipt.jpg").mime("image/jpeg"),
+                laravel::http::client::Attachment::from_data(bytes, name).mime(mime),
             )
             .form(fields)
             .await
             .ok()
-            .and_then(|r| Some((r.status().is_success(), r.json().ok()?)))
+            .and_then(|r| Some((r.status().as_u16(), r.json::<Value>().ok()?)));
+        // A timeout may already have delivered. Fall back only on a definitive rejection.
+        if timeline && matches!(&upload, Some((400, body)) if body["ok"] == false && body["error_code"] == 400) {
+            request(tg, "sendMessage", params).await
+        } else {
+            upload
+        }
     } else {
         request(tg, "sendMessage", params).await
     };
-    let Some((success, body)) = response else {
+    let Some((status, body)) = response else {
         return Delivery::Uncertain;
     };
-    if success
+    if (200..300).contains(&status)
         && body["ok"] == true
         && let Some(id) = body["result"]["message_id"].as_i64().filter(|id| *id > 0)
         && body["result"]["chat"]["id"].as_i64().is_none_or(|id| id == tg.chat_id)

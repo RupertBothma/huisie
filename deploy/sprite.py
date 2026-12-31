@@ -14,7 +14,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from credentials import Stop, account, calendar_id, private_group, require, telegram, token, write_private
+from credentials import Stop, account, calendar_id, private_group, require, telegram, token, workos, write_private
 
 UPDATES = ["message", "my_chat_member", "callback_query"]
 INTAKE = "gpt-5.4-mini-2026-03-17"
@@ -64,10 +64,13 @@ def environment(private, url, base, inputs):
     require(re.fullmatch(r"[a-zA-Z0-9_]+", name) and chat < 0 and a > 0 and b > 0
             and len({a, b, int(bot.split(":")[0])}) == 3, "Invalid Telegram household.")
     db = f"sqlite://{private}/demo.sqlite?mode=rw"
-    return dict(APP_NAME="Huisie", APP_ENV="demo", APP_DEBUG="false", APP_URL=origin(url),
+    return dict(**(workos(inputs["workos"]) if "workos" in inputs else {}),
+                APP_NAME="Huisie", APP_ENV="demo", APP_DEBUG="false", APP_URL=origin(url),
                 APP_KEY="base64:" + base64.b64encode(secrets.token_bytes(32)).decode(),
                 LOG_CHANNEL="stderr", LOG_LEVEL="warn", DB_CONNECTION="sqlite", DATABASE_URL=db,
+                SESSION_DRIVER="database", SESSION_ENCRYPT="true", SESSION_SECURE_COOKIE="true",
                 HUISIE_FICTIONAL_DATABASE_URL=db, HUISIE_SPRITE="true", HUISIE_PHOTO_DIR=str(private / "photos"),
+                HUISIE_DEMO_BOT_ADMIN="true" if inputs.get("allow_demo_bot_admin") is True else "false",
                 TELEGRAM_BOT_TOKEN=bot, TELEGRAM_BOT_USERNAME=name, TELEGRAM_CHAT_ID=str(chat),
                 PARTNER_A_ID=str(a), PARTNER_B_ID=str(b), TELEGRAM_WEBHOOK_SECRET=secrets.token_urlsafe(32),
                 GOOGLE_CALENDAR_ID=calendar_id(inputs["calendar"]["GOOGLE_CALENDAR_ID"]),
@@ -190,7 +193,7 @@ def probe(url, method, path, secret=None, body=None, *, local=False):
 
 def surface(url, *, local=False):
     route = "/api/telegram"
-    hidden = ["/", "/up", "/api/version", route, "/robots.txt", "/favicon.ico",
+    hidden = ["/", "/up", "/api/version", route, "/robots.txt", "/favicon.ico", "/build/manifest.json",
               "/broadcasting/auth", "/_workflow/resume"]
     for path in hidden:
         require(probe(url, "GET", path, local=local) == 404, "Unexpected GET response on " + path)
@@ -199,7 +202,11 @@ def surface(url, *, local=False):
     require(probe(url, "POST", route, local=local) == 403, "Unsigned webhook did not return 403.")
     if local:
         require(probe(url, "POST", route, "wrong", local=True) == 403, "Invalid webhook secret did not return 403.")
-    print("Only the expected webhook route responded. Unsigned POST rejected.")
+    require(probe(url, "GET", "/plan", local=local) == 200, "The board sign-in page is unavailable.")
+    for path in ("/plan/manifest.webmanifest", "/plan/icon-180.png", "/plan/icon-192.png", "/plan/icon-512.png"):
+        require(probe(url, "GET", path, local=local) == 200, "Missing home screen asset " + path)
+    require(probe(url, "GET", "/plan/household", local=local) == 401, "The board did not require sign-in.")
+    print("Board sign-in is available. Private household data and the webhook rejected unsigned requests.")
 
 
 def replay(env, database):

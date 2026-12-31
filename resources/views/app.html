@@ -3,8 +3,12 @@
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <link rel="preconnect" href="https://fonts.bunny.net">
-        <link rel="stylesheet" href="https://fonts.bunny.net/css?family=instrument-sans:400,500,600|instrument-serif:400,400i">
+        <meta name="robots" content="noindex,nofollow">
+        <meta name="theme-color" content="#175c49">
+        <meta name="apple-mobile-web-app-title" content="Huisie">
+        <link rel="manifest" href="/plan/manifest.webmanifest">
+        <link rel="apple-touch-icon" sizes="180x180" href="/plan/icon-180.png">
+        <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cpath fill='%23175c49' d='M3 14 18 2l15 12v19H22V22a4 4 0 0 0-8 0v11H3Z'/%3E%3Ccircle cx='27' cy='8' r='5' fill='%23ef8456'/%3E%3C/svg%3E">
 
         {{ vite_react_refresh() }}
         {{ vite("resources/js/app.tsx", "resources/js/pages/" ~ page.component ~ ".tsx") }}

@@ -648,10 +648,9 @@ fn recipient_for(requester: i64, choice: Recipients) -> Result<Option<i64>> {
     })
 }
 
-fn recipient(person: Option<i64>, [a, _]: [i64; 2]) -> &'static str {
+fn recipient(person: Option<i64>, partners: [i64; 2], names: &super::super::PartnerNames) -> &str {
     match person {
-        Some(id) if id == a => "Partner A",
-        Some(_) => "Partner B",
+        Some(id) => names.actor(id, partners),
         None => "both partners",
     }
 }
@@ -686,12 +685,12 @@ pub(super) fn buttons(r: &Reminder, target: DraftRef, buttons: &mut Vec<Button>,
     button(buttons, target, permitted, Action::Change, "Change plan");
 }
 
-fn scheduled(r: &Reminder, partners: [i64; 2], due: bool) -> Result<String> {
+fn scheduled(r: &Reminder, partners: [i64; 2], names: &super::super::PartnerNames, due: bool) -> Result<String> {
     let owner = r
         .owner_id
-        .map(|id| format!("\n{} took this task.", recipient(Some(id), partners)))
+        .map(|id| format!("\n{} took this task.", recipient(Some(id), partners, names)))
         .unwrap_or_default();
-    let who = recipient(r.recipient_id, partners);
+    let who = recipient(r.recipient_id, partners, names);
     let status = if due {
         "Reminder"
     } else if r.status == "sent" {
@@ -717,6 +716,7 @@ pub(in crate::household) async fn resolve(
     out: &mut Vec<Button>,
     partners: [i64; 2],
 ) -> Result<Option<String>> {
+    let names = scope.names().await?;
     let target = match *reply {
         Reply::Menu { target } | Reply::Edit { target } => target,
         Reply::Done { id } => {
@@ -736,7 +736,7 @@ pub(in crate::household) async fn resolve(
             else {
                 return Ok(None);
             };
-            return Ok(Some(scheduled(&r, partners, true)?));
+            return Ok(Some(scheduled(&r, partners, &names, true)?));
         }
     };
     let Some((plan, e)) = pending(scope, target, false).await? else {
@@ -766,9 +766,9 @@ pub(in crate::household) async fn resolve(
             )));
         }
         buttons(&r, target, out, partners, false);
-        return Ok(Some(scheduled(&r, partners, false)?));
+        return Ok(Some(scheduled(&r, partners, &names, false)?));
     }
-    let mut add = |choice, label| button(out, target, partners, choice, label);
+    let mut add = |choice, label: &str| button(out, target, partners, choice, label);
     let mut message = String::new();
     if plan.source.is_some()
         && let Some(e) = &e
@@ -779,7 +779,7 @@ pub(in crate::household) async fn resolve(
         let date = note.on_date.parse::<laravel::time::civil::Date>()?;
         message.push_str(&format!(
             "Based on {}’s {} bread note for {} guests.\n",
-            recipient(Some(note.author), partners),
+            recipient(Some(note.author), partners, &names),
             date.strftime("%-d %B %Y"),
             note.serves.unwrap_or_default()
         ));
@@ -792,7 +792,7 @@ pub(in crate::household) async fn resolve(
             "The old time no longer works. Please choose another time.\n"
         });
     }
-    let who = recipient(plan.recipient_id, partners);
+    let who = recipient(plan.recipient_id, partners, &names);
     message.push_str(&format!("Remind {who} to {}", plan.purpose));
     if let Some(e) = &e {
         message.push_str(&format!(" · {}", e.title));
@@ -850,8 +850,8 @@ pub(in crate::household) async fn resolve(
             }
         }
         add(Action::OtherTime, "Other time");
-        add(Action::Recipient(Some(partners[0])), "For Partner A");
-        add(Action::Recipient(Some(partners[1])), "For Partner B");
+        add(Action::Recipient(Some(partners[0])), &format!("For {}", names.a));
+        add(Action::Recipient(Some(partners[1])), &format!("For {}", names.b));
         add(Action::Recipient(None), "For both");
         add(
             Action::Quiet(plan.quiet_start.is_none()),

@@ -1,5 +1,5 @@
 use super::{Availability, Change, EventRef, Operation, Proposal, Window, ZONE, local, unavailable};
-use crate::config::services::Huisie;
+use crate::{config::services::Huisie, household::home};
 use gcp_auth::TokenProvider;
 use laravel::{
     Result,
@@ -41,14 +41,26 @@ pub(super) enum Write {
     Unknown,
 }
 
-pub(crate) async fn check_writer() -> Result<()> {
+// The existing calendar still grants its account writer access. Home always requests a read-only token.
+fn home_reader(role: &str) -> bool {
+    role == "reader" || (role == "writer" && home::transferred())
+}
+
+pub(crate) async fn check_access() -> Result<()> {
     let response = Google::open()
         .await?
         .request
         .query(json!({"maxResults": 1, "fields": "accessRole"}))
         .await
         .map_err(|_| unavailable())?;
-    if response.status() != 200 || response.json::<Value>().map_err(|_| unavailable())?["accessRole"] != "writer" {
+    let page = response.json::<Value>().map_err(|_| unavailable())?;
+    let role = page["accessRole"].as_str().ok_or_else(unavailable)?;
+    let allowed = if home::enabled() {
+        home_reader(role)
+    } else {
+        role == "writer"
+    };
+    if response.status() != 200 || !allowed {
         return Err(unavailable());
     }
     Ok(())
@@ -64,7 +76,11 @@ impl Google {
             let token = tokio::time::timeout(
                 Duration::from_secs(8),
                 account
-                    .token(&["https://www.googleapis.com/auth/calendar.events"])
+                    .token(&[if home::enabled() {
+                        "https://www.googleapis.com/auth/calendar.events.readonly"
+                    } else {
+                        "https://www.googleapis.com/auth/calendar.events"
+                    }])
                     .with_subscriber(tracing::Dispatch::none()),
             )
             .await
@@ -79,7 +95,7 @@ impl Google {
         })
     }
 
-    async fn list(&self, query: Value, fields: &str) -> Result<(Option<String>, Vec<Value>)> {
+    async fn list(&self, query: Value, fields: &str, first_start: Option<i64>) -> Result<(Option<String>, Vec<Value>)> {
         // Never fetch the household's event titles, locations or notes in a collection response.
         let fields = format!("accessRole,timeZone,nextPageToken,nextSyncToken,items({fields})");
         let request = self.request.clone().query(query).query([("fields", fields)]);
@@ -97,7 +113,12 @@ impl Google {
                 return Err(unavailable());
             }
             let page: Page = response.json().map_err(|_| unavailable())?;
-            if !matches!(page.access_role.as_str(), "writer" | "owner") {
+            let allowed = if home::enabled() {
+                home_reader(&page.access_role)
+            } else {
+                matches!(page.access_role.as_str(), "writer" | "owner")
+            };
+            if !allowed {
                 return Err(unavailable());
             }
             if tokens.is_empty() {
@@ -111,15 +132,97 @@ impl Google {
                 {
                     return Err(unavailable());
                 }
+                if let Some(from) = first_start {
+                    // Google filters by end time. Skip ongoing instances in the start-ordered result.
+                    if item["status"] == "cancelled"
+                        || instant(&item["start"], zone.as_deref()).ok_or_else(unavailable)? < from
+                    {
+                        continue;
+                    }
+                    return Ok((zone, vec![item]));
+                }
                 result.push(item);
             }
             match (page.next_page_token, page.next_sync_token) {
                 (Some(token), None) if !token.trim().is_empty() && !tokens.contains(&token) => tokens.push(token),
                 (None, Some(sync)) if !sync.trim().is_empty() => return Ok((zone, result)),
+                // Google omits the final sync token for orderBy=startTime. Only /next uses this order.
+                (None, None) if first_start.is_some() && zone.is_some() => return Ok((zone, result)),
                 _ => return Err(unavailable()),
             }
         }
         Err(unavailable())
+    }
+
+    pub(super) async fn next(&self, now: i64) -> Result<Option<Value>> {
+        let query = json!({
+            "singleEvents": true, "orderBy": "startTime", "maxResults": 8,
+            "timeMin": Timestamp::from_second(now)?.to_string()
+        });
+        let (_, events) = self.list(query, "id,status,start,end,visibility", Some(now)).await?;
+        let Some(mut item) = events.into_iter().next() else {
+            return Ok(None);
+        };
+        let visible = |event: &Value| event.get("visibility").is_none_or(|v| v == "default" || v == "public");
+        if visible(&item) {
+            let id = string(&item["id"])
+                .filter(|id| {
+                    id.len() <= 1024
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                })
+                .ok_or_else(unavailable)?;
+            let response = self
+                .request
+                .get(format!("{}/{id}", self.endpoint))
+                .query([("fields", "id,status,start,end,visibility,summary,htmlLink")])
+                .await
+                .map_err(|_| unavailable())?;
+            if response.status() != 200 {
+                return Err(unavailable());
+            }
+            let event: Value = response.json().map_err(|_| unavailable())?;
+            if ["id", "start", "end", "status"]
+                .iter()
+                .any(|key| item[*key] != event[*key])
+            {
+                return Err(unavailable());
+            }
+            if visible(&event) {
+                return Ok(Some(event));
+            }
+        }
+        item["summary"] = json!("Private event");
+        item["htmlLink"] = Value::Null;
+        Ok(Some(item))
+    }
+
+    pub(super) async fn travel(&self, windows: &[Window]) -> Result<Vec<Option<i64>>> {
+        let start = local(windows.first().ok_or_else(unavailable)?.start)?;
+        let end = local(windows.last().ok_or_else(unavailable)?.end)?;
+        let (zone, events)=self.list(
+            json!({"timeMin":start.timestamp().to_string(),"timeMax":end.timestamp().to_string(),"singleEvents":true}),
+            "id,status,transparency,start,end", None
+        ).await?;
+        let mut conflicts = vec![None; windows.len()];
+        for event in events {
+            if event["status"] == "cancelled" || event["transparency"] == "transparent" {
+                continue;
+            }
+            let from = instant(&event["start"], zone.as_deref()).ok_or_else(unavailable)?;
+            let to = instant(&event["end"], zone.as_deref()).ok_or_else(unavailable)?;
+            if to <= from {
+                return Err(unavailable());
+            }
+            for (window, conflict) in windows.iter().zip(&mut conflicts) {
+                if from < window.end && to > window.start {
+                    let time = from.max(window.start);
+                    *conflict = Some(conflict.unwrap_or(time).min(time));
+                }
+            }
+        }
+        Ok(conflicts)
     }
 
     pub async fn availability(&self, window: Window, exclude: Option<&EventRef>) -> Result<Availability> {
@@ -140,6 +243,7 @@ impl Google {
                     "timeMin":start.timestamp().to_string(), "timeMax":limit.to_string(), "singleEvents":true
                 }),
                 fields,
+                None,
             )
             .await?;
         let mut intervals = Vec::new();
@@ -183,6 +287,9 @@ impl Google {
     }
 
     pub async fn get(&self, id: &str) -> Result<Lookup> {
+        if home::enabled() {
+            return Err(unavailable());
+        }
         if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(unavailable());
         }
@@ -194,6 +301,7 @@ impl Google {
                 .list(
                     json!({"showDeleted":true}),
                     "id,status,extendedProperties/private/huisieOperation",
+                    None,
                 )
                 .await?;
             let Some(found) = items.iter().find(|item| item["id"] == id) else {
@@ -219,6 +327,9 @@ impl Google {
     }
 
     pub async fn write(&self, op: &Operation, plan: &Proposal, window: Window) -> Result<Write> {
+        if home::enabled() {
+            return Err(unavailable());
+        }
         let mut body = json!({
             "start":{"dateTime":local(window.start)?.strftime("%FT%T%:z").to_string(),"timeZone":ZONE},
             "end":{"dateTime":local(window.end)?.strftime("%FT%T%:z").to_string(),"timeZone":ZONE},

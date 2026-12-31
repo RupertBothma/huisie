@@ -75,6 +75,58 @@ async fn outcomes() -> laravel::Result<(i64, i64, i64)> {
 }
 
 #[laravel::test]
+async fn verification_survives_a_restart_and_another_start(_app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("local")?;
+    let path = laravel::storage::disk("local")?.path("enrolment.sqlite")?.unwrap();
+    let database = format!("sqlite://{}?mode=rwc", path.display());
+    let first = committed(&database);
+    first.command("migrate").await.assert_successful();
+    first
+        .scope(async || -> laravel::Result<()> {
+            let http = telegram().with("*/sendMessage", json!({"ok":true,"result":{"message_id":80}}));
+            post(&first, message(1, "b", "/start")).await;
+            drain().await?;
+            http.assert_sent(|r| r.data()["text"] == SETUP_PROMPT);
+            prove(&first, 2, "b", 80).await;
+            db::query!("UPDATE household SET challenge_until=1").update().await?;
+            Ok(())
+        })
+        .await?;
+    drop(first);
+
+    let restarted = committed(&database);
+    restarted
+        .scope(async || -> laravel::Result<()> {
+            let http = group(&cases()["access"]["verified_members"], false);
+            post(&restarted, message(3, "a", "/start@HuisieBot")).await;
+            drain().await?;
+            http.assert_sent(|r| {
+                r.data()["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("already verified"))
+            });
+            prove(&restarted, 4, "a", 80).await;
+            assert_eq!(verify_group().await?, None);
+            prove(&restarted, 5, "a", 88).await;
+            assert_eq!(verify_group().await?, Some(1));
+            prove(&restarted, 5, "a", 88).await;
+            prove(&restarted, 6, "b", 88).await;
+            drain().await?;
+            assert_eq!(
+                http.sent()
+                    .iter()
+                    .filter(|r| r.data()["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("both verified")))
+                    .count(),
+                1
+            );
+            Ok(())
+        })
+        .await
+}
+
+#[laravel::test]
 async fn changed_group_blocks_retrieval(_app: Application) -> laravel::Result<()> {
     let _disk = laravel::storage::fake("local")?;
     let access = &cases()["access"];
@@ -214,6 +266,161 @@ async fn elevated_or_unrestricted_bot_cannot_verify(app: Application) -> laravel
     prove(&app, 6, "b", 81).await;
     assert_eq!(verify_group().await?, None);
     Ok(())
+}
+
+#[tokio::test]
+async fn demo_admin_ignores_group_chat_and_still_needs_two_replies() -> laravel::Result<()> {
+    let app = configured().with_env("HUISIE_DEMO_BOT_ADMIN", "true").create();
+    app.scope(async || -> laravel::Result<()> {
+        let members = &cases()["access"]["verified_members"];
+        let http = group_with_bot(members, false, "administrator", bot_identity()).with(
+            "*/getChat",
+            json!({"ok":true,"result":{"id":cases()["actors"]["chat"],"type":"group"}}),
+        );
+        post(&app, message(1, "a", "/start@HuisieBot")).await;
+        drain().await?;
+        let prompt = http
+            .sent()
+            .into_iter()
+            .find(|r| r.url().ends_with("/sendMessage"))
+            .unwrap();
+        let prompt = prompt.data()["text"].as_str().unwrap().to_owned();
+        assert!(prompt.contains("admin") && prompt.contains(SETUP_PROMPT));
+        prove(&app, 2, "a", 88).await;
+        prove(&app, 3, "a", 88).await;
+        assert_eq!(verify_group().await?, None);
+        // Existing rehearsals can have a first reply on a prompt with an old deadline.
+        db::query!("UPDATE household SET challenge_until=1").update().await?;
+        app.travel(2.days());
+        prove(&app, 4, "b", 88).await;
+        assert_eq!(verify_group().await?, Some(1));
+        drain().await?;
+        assert_eq!(
+            http.sent().iter().filter(|r| r.url().ends_with("/sendMessage")).count(),
+            2
+        );
+        http.assert_sent(|r| {
+            r.data()["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("both verified") && text.contains("admin"))
+        });
+        post(&app, message(5, "a", "ordinary chat")).await;
+        post(&app, message(6, "b", "/unrelated private text")).await;
+        let mut photo = message(7, "a", "");
+        photo["message"]["photo"] = json!([{"file_id":"unaddressed"}]);
+        post(&app, photo).await;
+        assert_eq!(
+            db::query!("SELECT count(*) FROM inbox WHERE update_id>=5")
+                .scalar::<i64>()
+                .await?,
+            Some(0)
+        );
+        assert!(!work_once().await?);
+        assert_eq!(verify_group().await?, Some(1));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn next_event_checks_both_partners_before_and_after_the_read() -> laravel::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let app = configured()
+        .with_env("HUISIE_DEMO_BOT_ADMIN", "true")
+        .with_env("GOOGLE_CALENDAR_ID", "family")
+        .create();
+    app.scope(async || -> laravel::Result<()> {
+        let changed = Arc::new(AtomicBool::new(false));
+        let group = changed.clone();
+        let read = changed.clone();
+        let http = group_with_bot(
+            &cases()["access"]["verified_members"],
+            false,
+            "administrator",
+            bot_identity(),
+        )
+        .with("*/getChat", move |_: &client::Request| {
+            json!({"ok":true,"result":{"id":cases()["actors"]["chat"],"type":"supergroup",
+                    "is_forum":group.load(Ordering::SeqCst)}})
+        })
+        .with("*/calendars/family/events*", move |_: &client::Request| {
+            read.store(true, Ordering::SeqCst);
+            json!({"accessRole":"writer","items":[],"nextSyncToken":"end"})
+        });
+        post(&app, message(1, "a", "/next@HuisieBot")).await;
+        drain().await?;
+        http.assert_nothing_sent();
+        post(&app, message(2, "a", "/start")).await;
+        drain().await?;
+        prove(&app, 3, "a", 88).await;
+        prove(&app, 4, "b", 88).await;
+        drain().await?;
+        post(&app, message(5, "a", "/next")).await;
+        drain().await?;
+        assert!(changed.load(Ordering::SeqCst));
+        assert_eq!(verify_group().await?, None);
+        assert_eq!(
+            http.sent().iter().filter(|r| r.url().ends_with("/sendMessage")).count(),
+            2
+        );
+        http.assert_not_sent(|r| {
+            r.data()["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("No upcoming"))
+        });
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn demo_admin_rejects_public_groups_topics_and_incomplete_checks() -> laravel::Result<()> {
+    let chat = &cases()["actors"]["chat"];
+    for group in [
+        json!({"id":chat,"type":"supergroup","username":"public"}),
+        json!({"id":chat,"type":"supergroup","active_usernames":["public"]}),
+        json!({"id":chat,"type":"supergroup","is_forum":true}),
+        json!({"id":chat,"type":"channel"}),
+        json!({"id":-1,"type":"group"}),
+        Value::Null,
+    ] {
+        let app = configured().with_env("HUISIE_DEMO_BOT_ADMIN", "true").create();
+        app.scope(async || -> laravel::Result<()> {
+            let members = &cases()["access"]["verified_members"];
+            let _http = group_with_bot(members, false, "administrator", bot_identity())
+                .with("*/getChat", json!({"ok":true,"result":group}));
+            let a = proofs(&app).await?;
+            assert_eq!(verify_group().await?, None);
+            assert!(!a.is_current().await?);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn demo_admin_needs_a_fictional_sprite_or_test_fixture() {
+    for (mode, sprite, database, valid) in [
+        ("production", "true", TEST_DB, false),
+        ("demo", "true", "sqlite://other", false),
+        ("demo", "false", TEST_DB, false),
+        ("demo", "true", TEST_DB, true),
+    ] {
+        let app = committed_config(TEST_DB)
+            .with_envs([
+                ("APP_ENV", mode),
+                ("HUISIE_TEST_TELEGRAM_PORT", ""),
+                ("HUISIE_SPRITE", sprite),
+                ("HUISIE_FICTIONAL_DATABASE_URL", database),
+                ("HUISIE_DEMO_BOT_ADMIN", "true"),
+            ])
+            .create();
+        assert_eq!(app.boot().await.is_ok(), valid, "{mode}, sprite={sprite}, {database}");
+    }
 }
 
 #[laravel::test(app = household)]

@@ -17,15 +17,43 @@ fn cardinal(whole: &str) -> Option<i64> {
     })
 }
 
-pub(super) fn amount(text: &str) -> Option<i64> {
+pub(in crate::household) fn amount(text: &str) -> Option<i64> {
     let lower = text.trim().to_lowercase();
     let value = lower
+        .strip_prefix("eur ")
+        .unwrap_or(&lower)
+        .trim_end_matches('€')
         .trim_start_matches('€')
         .trim_start()
         .trim_end_matches("euros")
         .trim_end_matches("euro")
         .trim_end_matches("eur")
         .trim();
+    // Require a currency marker for grouped thousands. Unlabelled three-place numbers are ambiguous.
+    let grouped;
+    let value = if value != lower
+        && let Some((lead, separator, rest)) = value
+            .find(['.', ','])
+            .map(|i| (&value[..i], &value[i..i + 1], &value[i + 1..]))
+        && (1..=3).contains(&lead.len())
+        && lead.bytes().all(|v| v.is_ascii_digit())
+        && !lead.starts_with('0')
+        && rest.bytes().take_while(u8::is_ascii_digit).count() == 3
+    {
+        let split = if separator == "," { '.' } else { ',' };
+        let integer = value.split(split).next()?;
+        if integer
+            .split(separator)
+            .skip(1)
+            .any(|s| s.len() != 3 || !s.bytes().all(|v| v.is_ascii_digit()))
+        {
+            return None;
+        }
+        grouped = integer.replace(separator, "") + &value[integer.len()..];
+        grouped.as_str()
+    } else {
+        value
+    };
     let (whole, cents) = value.split_once(['.', ',']).unwrap_or((value, ""));
     let whole = cardinal(whole)?;
     let fraction = match cents.as_bytes() {
@@ -35,6 +63,78 @@ pub(super) fn amount(text: &str) -> Option<i64> {
         _ => return None,
     };
     whole.checked_mul(100)?.checked_add(fraction).filter(|n| *n > 0)
+}
+
+fn trip_noun(word: &str) -> bool {
+    matches!(word, "trip" | "holiday" | "vacation" | "reis" | "vakantie" | "vakansie")
+}
+
+pub(in crate::household) fn trip_label(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    trip_noun(match lower.split_once(' ') {
+        Some(("the" | "our" | "this" | "that" | "die" | "ons" | "de" | "onze" | "deze", noun)) => noun,
+        _ => &lower,
+    })
+}
+
+pub(super) fn price_reference(text: &str, cents: i64) -> bool {
+    let lower = text.trim_end_matches(['?', '!', '.']).to_lowercase();
+    amount(&lower) == Some(cents)
+        || lower
+            .split_whitespace()
+            .any(|word| trip_noun(word) || matches!(word, "it" | "instead" | "dit" | "eerder" | "daarvan"))
+}
+
+pub(super) fn separate_trip(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let mut words = lower.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if matches!(
+            word,
+            "another" | "new" | "separate" | "different" | "ander" | "andere" | "nieuwe" | "nuwe"
+        ) && words
+            .peek()
+            .is_some_and(|noun| trip_noun(noun.trim_end_matches(|c: char| !c.is_alphabetic())))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn not_euro_total(s: &str) -> bool {
+    s.contains(['$', '£', '¥'])
+        || [
+            "usd",
+            "gbp",
+            "per night",
+            "/night",
+            "per person",
+            "per nacht",
+            "per nag",
+            "per persoon",
+            "p.p.",
+        ]
+        .iter()
+        .any(|label| s.contains(label))
+        || s.split_whitespace().any(|word| token(word) == "each")
+}
+
+pub(super) fn quote_amount(span: &str) -> Option<i64> {
+    let s = span.trim().to_lowercase().replace("eur ", "€").replace(" euro", "€");
+    if not_euro_total(&s) {
+        return None;
+    }
+    let (label, value) = s.split_once('€')?;
+    if value.contains('€') {
+        return None;
+    }
+    let digits = if value.trim().is_empty() {
+        label.split_whitespace().last()?
+    } else {
+        value.trim()
+    };
+    amount(&format!("€{digits}"))
 }
 
 pub(super) fn receipt_total(text: &str) -> Option<i64> {

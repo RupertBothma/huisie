@@ -23,11 +23,17 @@ ROLES = {"http": [CURRENT + "/deploy/run", "serve", "--host", "0.0.0.0", "--port
 FILES = {CASES, "Cargo.lock", "Cargo.toml", "build.rs", "rustfmt.toml", "database/schema/.gitkeep",
          "storage/app/.gitignore", "storage/logs/.gitignore", "pi/household.ts", "pi/system.md",
          "pi/package.json", "pi/package-lock.json", "deploy/build", "deploy/run",
-         "deploy/credentials.py", "deploy/sprite.py"}
+         "deploy/credentials.py", "deploy/sprite.py", "package.json", "package-lock.json", "vite.config.ts",
+         "tsconfig.json", "resources/views/app.html", "resources/js/app.tsx", "resources/js/pages/Plan.tsx",
+         "resources/css/app.css", "resources/css/plan.css", "public/plan/manifest.webmanifest",
+         "src/household/planning/assistant/fonts/Inter-Regular.ttf", "src/household/planning/assistant/fonts/Inter-Bold.ttf",
+         "src/household/planning/assistant/fonts/LICENSE.txt",
+         "public/plan/icon-180.png", "public/plan/icon-192.png", "public/plan/icon-512.png"}
 
 
 def in_release(path):
-    return path in FILES or bool(re.fullmatch(r"(src|database|tests)/[-A-Za-z0-9_/]+\.rs", path))
+    return path in FILES or bool(re.fullmatch(
+        r"(src|database|tests)/[-A-Za-z0-9_/]+\.rs|resources/js/(planning|pages|welcome)/[-A-Za-z0-9_]+\.tsx?", path))
 
 
 def git(*args):
@@ -123,6 +129,9 @@ def remote(action, url):
     if action == "install":
         directory = ROOT + "/releases/" + revision()
         inputs = {key: read_private(PRIVATE / (key + ".json")) for key in ("telegram", "calendar")}
+        if (PRIVATE / "workos.json").exists():
+            inputs["workos"] = read_private(PRIVATE / "workos.json")
+        inputs["allow_demo_bot_admin"] = os.environ.get("HUISIE_DEMO_BOT_ADMIN") == "true"
         bot = inputs["telegram"]
         bot["TELEGRAM_BOT_TOKEN"] = token(resolve(bot["TELEGRAM_BOT_TOKEN"]))
         data = json.dumps(inputs).encode()

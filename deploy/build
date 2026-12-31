@@ -37,6 +37,9 @@ node_bin=$(command -v node)
 sprite_bin=$(command -v sprite-env)
 test -x "$sprite_bin"
 printf '%s\n' "${node_bin%/*}:${sprite_bin%/*}:/usr/local/bin:/usr/bin:/bin" > .runtime-path
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build
+test -s public/build/manifest.json
 npm ci --prefix pi --ignore-scripts --no-audit --no-fund
 test "$(./pi/node_modules/.bin/pi --version)" = 1.12.0
 export HUISIE_BUILD_ID="$revision"

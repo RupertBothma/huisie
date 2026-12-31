@@ -1,10 +1,15 @@
+pub(crate) mod access;
+pub(crate) mod alerts;
 pub mod budget;
 pub mod calendar;
 pub mod decisions;
 pub mod goals;
+pub(crate) mod home;
 pub mod intake;
 pub mod memory;
+mod partners;
 pub mod pi;
+pub mod planning;
 pub mod receipts;
 pub mod reminders;
 pub mod telegram;
@@ -14,6 +19,8 @@ pub mod worker;
 
 use crate::config::services::Huisie;
 use laravel::time::{Timestamp, ZonedDateTime};
+use partners::PartnerNames;
+pub(crate) use partners::valid_names;
 
 pub(crate) const DEMO_CASES: &str = "docs/superpowers/plans/2026-12-29-huisie-cases.json";
 

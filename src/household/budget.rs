@@ -69,6 +69,10 @@ pub async fn read_budget(scope: &Scope, period: &str) -> Result<Balance> {
 
 // Already verified. A single statement also sees uncommitted changes in an approval transaction.
 pub(super) async fn snapshot(scope: &Scope, period: &str) -> Result<Balance> {
+    snapshot_with_receipts(scope, period, false).await
+}
+
+pub(super) async fn snapshot_with_receipts(scope: &Scope, period: &str, all_receipts: bool) -> Result<Balance> {
     if !valid_date(&format!("{period}-01")) {
         return Err(unavailable());
     }
@@ -85,7 +89,7 @@ pub(super) async fn snapshot(scope: &Scope, period: &str) -> Result<Balance> {
                AND r.expense_id IS NULL AND r.removed=0 AND purpose IN ('intake','edit_receipt')
                AND status='pending' AND expires_at>{now}
                AND json_type(payload,'$.receipt')='object'
-               AND coalesce(json_extract(payload,'$.receipt.category'),'groceries')='groceries'
+               AND ({all_receipts} OR coalesce(json_extract(payload,'$.receipt.category'),'groceries')='groceries')
                AND coalesce(substr(json_extract(payload,'$.receipt.date'),1,7),{month})={period}) AS pending
          FROM household h LEFT JOIN budgets b
            ON b.chat_id=h.chat_id AND b.period={period} AND b.category='groceries'

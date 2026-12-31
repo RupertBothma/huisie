@@ -653,11 +653,11 @@ async fn confirm(scope: &Scope, target: DraftRef, action: Action) -> Result<(i64
             },
         ) if amount > 0 && intake::valid_date(&day) && day <= amsterdam_now()?.date().to_string() => {
             let action = serde_json::to_string(&turn::Action::Goals(action))?;
-            let limit = i64::MAX - amount;
+            let limit = crate::household::planning::MAX_AMOUNT - amount;
             if !snapshot(scope, &period_today()?)
                 .await?
                 .iter()
-                .any(|g| g.id == goal && g.status != "idea")
+                .any(|g| g.id == goal && g.status != "idea" && g.target.is_none_or(|t| g.actual <= t - amount))
             {
                 return Ok((0, vec![Reply::Invalid.spec()?]));
             }
@@ -793,7 +793,7 @@ pub(super) fn metadata(
     )
 }
 
-fn describe(goal: &Goal) -> String {
+fn describe(goal: &Goal, names: &super::super::PartnerNames) -> String {
     format!(
         "{} · {} · {} actual deposits · {} monthly\n{}",
         goal.name,
@@ -804,7 +804,7 @@ fn describe(goal: &Goal) -> String {
             goal.target,
             goal.deadline.as_deref(),
             goal.priority,
-            goal.owner.as_deref(),
+            goal.owner.as_deref().map(|role| names.label(role)),
             goal.next_task.as_deref(),
             goal.review_date.as_deref()
         )
@@ -825,6 +825,7 @@ pub(in crate::household) async fn resolve(
             permitted,
         })
     };
+    let names = scope.names().await?;
     let period = if matches!(reply, Reply::Actuals { .. }) {
         base_period(scope).await?
     } else {
@@ -949,7 +950,7 @@ pub(in crate::household) async fn resolve(
                                 amount,
                                 date.as_deref(),
                                 priority.unwrap_or(1),
-                                owner_label(owner, scope.actor_id, permitted),
+                                owner_label(owner, scope.actor_id, permitted).map(|role| names.label(role)),
                                 next_task.as_deref(),
                                 review_date.as_deref()
                             )
@@ -1005,12 +1006,16 @@ pub(in crate::household) async fn resolve(
             text
         }
         Reply::List if goals.is_empty() => "There are no shared savings goals yet.".into(),
-        Reply::List => goals.iter().map(describe).collect::<Vec<_>>().join("\n\n"),
+        Reply::List => goals
+            .iter()
+            .map(|g| describe(g, &names))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
         Reply::Saved { goal } => {
             let Some(saved) = goals.iter().find(|g| g.id == goal) else {
                 return Ok(None);
             };
-            format!("Saved the idea. No funding changed.\n{}", describe(saved))
+            format!("Saved the idea. No funding changed.\n{}", describe(saved, &names))
         }
         Reply::Invalid => "Please check the goal, amount and dates. Nothing changed.".into(),
         Reply::Protected => "This contribution is protected. No funding changed.".into(),

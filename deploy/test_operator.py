@@ -16,9 +16,11 @@ class Operator(unittest.TestCase):
         with mock.patch.object(h, "read_private", side_effect=lambda path: dict(entries[path.stem])), \
                 mock.patch.object(h, "revision", return_value="b" * 40), mock.patch.object(h, "execute") as upload, \
                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=b"404:fixture")) as read:
-            h.remote("install", URL)
+            with mock.patch.dict(h.os.environ, {"HUISIE_DEMO_BOT_ADMIN": "false"}):
+                h.remote("install", URL)
             body = json.loads(upload.call_args.kwargs["data"])
             self.assertEqual(body["telegram"]["TELEGRAM_BOT_TOKEN"], "404:fixture")
+            self.assertFalse(body.get("allow_demo_bot_admin"))
             self.assertNotIn("openai", body)
             self.assertNotIn("404:fixture", str(upload.call_args.args))
             self.assertNotIn("op://", str(body))
@@ -27,15 +29,33 @@ class Operator(unittest.TestCase):
             with self.assertRaises(Stop):
                 h.remote("install", URL)
             upload.assert_called_once()
+            read.return_value.returncode = 0
+            with mock.patch.dict(h.os.environ, {"HUISIE_DEMO_BOT_ADMIN": "true"}):
+                h.remote("install", URL)
+            self.assertIs(json.loads(upload.call_args.kwargs["data"])["allow_demo_bot_admin"], True)
 
     def test_only_reviewed_deployment_material_can_be_packaged(self):
         for name in (".git/config", ".env", ".env.example", "deploy/telegram.json", "deploy/__pycache__/x.pyc",
-                     "docs/superpowers/plans/2026-12-29-huisie-agent.md", "storage/app/database.sqlite",
-                     "src/secrets.json", "target/debug/huisie", "pi/node_modules/mod.js", "tests/bot.ogg"):
+                     "demo/generated/forecast.json", "demo/public/media/huisie.mp4", "storage/app/database.sqlite",
+                     "src/secrets.json", "target/debug/huisie", "pi/node_modules/mod.js", "tests/bot.ogg",
+                     "resources/js/planning/notes.txt", "public/build/assets/app.js", "resources/views/secrets.html",
+                     "public/plan/private.json", "public/plan/icon-144.png", "src/household/planning/assistant/fonts/private.ttf"):
             self.assertFalse(h.in_release(name), name)
         for name in ("Cargo.lock", "src/main.rs", "pi/system.md", "deploy/run",
-                     "database/schema/.gitkeep", "tests/journeys.rs", "deploy/sprite.py", h.CASES):
+                     "src/household/planning/assistant/fonts/Inter-Regular.ttf", "src/household/planning/assistant/fonts/Inter-Bold.ttf",
+                     "src/household/planning/assistant/fonts/LICENSE.txt", "resources/js/planning/Timeline.tsx",
+                     "database/schema/.gitkeep", "tests/journeys.rs", "deploy/sprite.py", h.CASES,
+                     "resources/js/planning/model.ts", "resources/js/planning/Board.tsx", "resources/views/app.html",
+                     "resources/js/pages/Plan.tsx", "package-lock.json", "vite.config.ts", "resources/css/plan.css",
+                     "public/plan/manifest.webmanifest", "public/plan/icon-180.png", "public/plan/icon-192.png",
+                     "public/plan/icon-512.png"):
             self.assertTrue(h.in_release(name), name)
+
+    def test_home_image_includes_only_the_reviewed_chart_fonts_and_license(self):
+        prefix = "src/household/planning/assistant/fonts/"
+        rules = (h.REPO / "deploy/Dockerfile.dockerignore").read_text().splitlines()
+        self.assertEqual({line[1:] for line in rules if line.startswith("!" + prefix)},
+                         {path for path in h.FILES if path.startswith(prefix)})
 
     def test_services_are_never_hijacked_or_left_exposed(self):
         exact = {"http": {"endpoint": {"port": 8080, "protocol": "http"}, "exposure": "authenticated"}}

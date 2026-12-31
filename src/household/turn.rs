@@ -3,7 +3,9 @@ pub(super) use planning::answer;
 pub use planning::prepare;
 
 use super::{
-    Scope, budget, calendar, decisions, goals, intake, memory, receipts, reminders,
+    Scope, budget, calendar, decisions, goals, intake, memory,
+    planning::chat,
+    receipts, reminders,
     telegram::{self, Input},
     wall_now,
     worker::queue,
@@ -19,6 +21,7 @@ pub enum Purpose {
     Reminder,
     Event,
     Decision,
+    Planning,
     Goals,
     Intake,
     BudgetMenu,
@@ -38,6 +41,7 @@ impl Purpose {
             Self::Reminder => "reminder",
             Self::Event => "event",
             Self::Decision => "decision",
+            Self::Planning => "planning",
             Self::Goals => "goals",
             Self::Intake => "intake",
             Self::ReceiptMenu => "receipt_menu",
@@ -59,6 +63,7 @@ pub enum Action {
     OptOut,
     Reminder(reminders::Action),
     Decision(decisions::Action),
+    Planning(chat::Action),
     Goals(goals::Action),
     EventOnly,
     AddBoth,
@@ -96,6 +101,7 @@ impl Action {
             Self::OptIn | Self::OptOut => Purpose::Notifications,
             Self::Reminder(_) => Purpose::Reminder,
             Self::Decision(_) => Purpose::Decision,
+            Self::Planning(_) => Purpose::Planning,
             Self::Goals(action) => action.purpose(),
             Self::EventOnly | Self::AddBoth | Self::ChangeEvent | Self::RecheckEvent | Self::ReconcileEvent(_) => {
                 Purpose::Event
@@ -127,6 +133,7 @@ pub struct DraftRef {
 pub enum Part {
     Setup,
     Welcome,
+    NextEvent,
     Retry,
     TryText,
     TypeAnswer,
@@ -135,6 +142,7 @@ pub enum Part {
     Memory(memory::Reply),
     Budget(budget::Reply),
     Decision(decisions::Reply),
+    Planning(chat::Reply),
     Goals(goals::Reply),
     Calendar(calendar::Reply),
     Receipt(receipts::Reply),
@@ -163,6 +171,12 @@ pub struct ReplySpec {
 
 impl ReplySpec {
     pub fn new(parts: Vec<Part>) -> Result<Self> {
+        if super::home::enabled() {
+            return Ok(Self {
+                recipients: super::home::PARTNERS,
+                parts,
+            });
+        }
         let config = laravel::config();
         let tg = config
             .section::<Huisie>()
@@ -239,7 +253,25 @@ pub async fn handle(scope: Scope, input: Input) -> Result<Vec<ReplySpec>> {
     }
     let part = match input {
         Input::Prepared(replies) => return Ok(replies),
+        Input::Verified => {
+            // A waiting reply delivered when access resumed already tells the group it's ready.
+            if db::query!(
+                "SELECT 1 FROM effects WHERE chat_id={scope.chat_id} AND bot_id={tg.bot_id}
+                 AND access_epoch={scope.access_epoch} AND setup=0 AND reminder_id IS NULL
+                 AND state='done' AND provider_ref IS NOT NULL LIMIT 1"
+            )
+            .scalar::<i64>()
+            .await?
+            .is_some()
+            {
+                return Ok(vec![]);
+            }
+            Part::Welcome
+        }
         Input::Command { .. } if start => Part::Welcome,
+        Input::Command { text, .. } if text.split_whitespace().next() == Some("/board") => {
+            return chat::board();
+        }
         Input::Command { text, .. } if text.trim() == "/notifications" => {
             let Some(target) = draft(&scope, 0, Purpose::Notifications, &()).await? else {
                 return Ok(vec![]);
@@ -254,6 +286,7 @@ pub async fn handle(scope: Scope, input: Input) -> Result<Vec<ReplySpec>> {
             return Ok(vec![]);
         }
         Input::Command { text, .. } if text.trim() == "/calendar" => return calendar::recovery(&scope, None).await,
+        Input::Command { text, .. } if text.trim() == "/next" => Part::NextEvent,
         Input::Command { text, .. } if text.split_whitespace().next() == Some("/receipts") => {
             return receipts::command(&scope, text.trim_start_matches("/receipts").trim()).await;
         }
@@ -461,6 +494,8 @@ async fn callback(scope: &Scope, message_id: i64, data: &str) -> Result<()> {
                     .map(|id| (id, target, action)));
             }
             Action::Reminder(_) | Action::Decision(_) => return Ok(Some((target.id, target, action))),
+            Action::Planning(chat::Action::CheckDates) => return Ok(Some((target.id, target, action))),
+            Action::Planning(choice) => Box::pin(chat::callback(scope, target, choice)).await?,
             Action::Goals(choice) => Box::pin(goals::callback(scope, target, choice)).await?,
             Action::OpenNote => memory::open(scope, target).await?,
             Action::SaveReceipt { .. }
@@ -495,6 +530,7 @@ async fn callback(scope: &Scope, message_id: i64, data: &str) -> Result<()> {
     .await?;
     if let Some((id, target, action)) = pending {
         match action {
+            Action::Planning(chat::Action::CheckDates) => Box::pin(chat::check_dates(scope, target)).await?,
             Action::Decision(choice) => {
                 Box::pin(decisions::callback(scope, target, choice)).await?;
             }
@@ -570,10 +606,17 @@ pub(super) async fn resolve(scope: &Scope, reply: &ReplySpec) -> Result<Option<C
         return Ok(None);
     };
     let mut sources = reply.clone();
+    let notice = if tg.demo_admin {
+        "Rehearsal only. As an admin I receive ordinary group messages and ignore them. Please use fictional examples.\n\n"
+    } else {
+        ""
+    };
     if reply.setup() {
-        let eligible = telegram::setup_epoch(tg).await? == Some(scope.access_epoch);
-        return Ok(eligible.then(|| Card {
-            text: telegram::SETUP_PROMPT.into(),
+        let setup = telegram::setup(tg)
+            .await?
+            .filter(|(epoch, _)| *epoch == scope.access_epoch);
+        return Ok(setup.map(|(_, prompt)| Card {
+            text: format!("{notice}{prompt}"),
             buttons: vec![],
             photo: None,
             sources,
@@ -589,11 +632,11 @@ pub(super) async fn resolve(scope: &Scope, reply: &ReplySpec) -> Result<Option<C
     for mut part in std::mem::take(&mut sources.parts) {
         match &mut part {
             Part::Setup => return Ok(None),
-            Part::Welcome => text.push(
-                "You’re both verified. Reply to a Huisie message with text, a voice note or a photo. \
-                 Use /notifications to choose whether to get suggestions."
-                    .into(),
-            ),
+            Part::Welcome => text.push(format!(
+                "{notice}You’re both verified. Reply to a Huisie message with text, a voice note or a photo. \
+                 Use /next for the next calendar event or /notifications for suggestions. Open /board to plan your goals."
+            )),
+            Part::NextEvent => text.push("I couldn’t check the shared calendar. Try /next again in a moment.".into()),
             Part::Retry => text.push("I couldn’t finish. Check the latest result before trying again.".into()),
             Part::TryText => text.push("I couldn’t read that clearly. Please reply in text.".into()),
             Part::TypeAnswer => text.push("Please reply in text to my original question. Your draft hasn’t changed.".into()),
@@ -604,6 +647,11 @@ pub(super) async fn resolve(scope: &Scope, reply: &ReplySpec) -> Result<Option<C
                     continue;
                 };
                 text.push(message);
+            }
+            Part::Planning(reply) => {
+                if let Some(message)=Box::pin(chat::resolve(scope,reply,&mut buttons,sources.recipients)).await? {
+                    text.push(message);
+                }
             }
             Part::Goals(reply) => {
                 let Some(message) = Box::pin(goals::resolve(scope, reply, &mut buttons, sources.recipients)).await?

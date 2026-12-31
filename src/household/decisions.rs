@@ -3,7 +3,7 @@ use super::{
     budget::{self, Balance},
     domain_now, goals,
     intake::euros,
-    memory, telegram,
+    memory, planning, telegram,
     turn::{self, Button, DraftRef, Part, Purpose, ReplySpec},
     wall_now,
     worker::queue,
@@ -17,6 +17,7 @@ pub enum Kind {
     Hold,
     Limit,
     Allocation(goals::Funding),
+    Household(Box<planning::Edit>),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub struct Impact {
 pub enum Figures {
     Groceries(Impact),
     Savings(goals::Impact),
+    Household(planning::Impact),
 }
 
 #[derive(Debug, db::FromRow)]
@@ -111,17 +113,17 @@ impl Change {
     }
 
     fn editable(&self) -> bool {
-        !matches!(&self.kind,Kind::Allocation(change) if !change.editable())
+        !matches!(self.kind, Kind::Household(_)) && !matches!(&self.kind,Kind::Allocation(change) if !change.editable())
     }
 
     fn valid(&self) -> Result<bool> {
-        Ok(self.amount > 0
+        Ok((self.amount > 0 || matches!(self.kind, Kind::Household(_)))
             && super::intake::valid_date(&format!("{}-01", self.period))
             && self.period >= current_period()?
             && self.ends() >= self.period.as_str()
             && super::intake::valid_date(&format!("{}-01", self.ends()))
             && match self.kind {
-                Kind::Allocation(_) => {
+                Kind::Allocation(_) | Kind::Household(_) => {
                     !self.purpose.trim().is_empty()
                         && !self.purpose.contains(char::is_control)
                         && self.purpose.encode_utf16().count() <= 220
@@ -132,6 +134,7 @@ impl Change {
 
     async fn current_impact(&self, scope: &Scope) -> Result<Figures> {
         match &self.kind {
+            Kind::Household(edit) => Ok(Figures::Household(Box::pin(edit.impact(scope)).await?)),
             Kind::Allocation(funding) => Ok(Figures::Savings(funding.impact(scope, self).await?)),
             _ => Ok(Figures::Groceries(
                 self.simulate(&budget::snapshot(scope, &self.period).await?)?,
@@ -145,7 +148,7 @@ impl Change {
         }
         // An unrepresentable shortfall blocks this proposal, never the purchase that prompted a refresh.
         let after = match self.kind {
-            Kind::Allocation(_) => return Err(unavailable()),
+            Kind::Allocation(_) | Kind::Household(_) => return Err(unavailable()),
             Kind::Hold => balance.available.and_then(|free| free.checked_sub(self.amount)),
             Kind::Limit => self
                 .amount
@@ -165,13 +168,19 @@ impl Change {
     fn reason(&self, figures: &Figures) -> Result<String> {
         let amount = euros(self.amount);
         let detail = match self.kind {
+            Kind::Household(_) => {
+                let Figures::Household(plan) = figures else {
+                    return Err(unavailable());
+                };
+                return Ok(format!("Approved by Partner A and Partner B.\n{}", plan.message));
+            }
             Kind::Allocation(_) => {
                 let Figures::Savings(impact) = figures else {
                     return Err(unavailable());
                 };
                 return Ok(format!(
                     "Approved by Partner A and Partner B.\n{}",
-                    impact.describe(self)?
+                    impact.describe(self, None)?
                 ));
             }
             Kind::Hold => format!("You both approved {amount} for {}.", self.purpose),
@@ -198,6 +207,7 @@ impl Preview {
 
     fn allowed(&self) -> bool {
         match &self.impact {
+            Figures::Household(plan) => plan.allowed,
             Figures::Savings(impact) => impact.blocked.is_none(),
             Figures::Groceries(impact) => {
                 impact.after.is_some_and(|left| left >= 0)
@@ -245,6 +255,17 @@ pub(super) async fn open(scope: &Scope, target: DraftRef, change: Change) -> Res
 }
 
 async fn create(scope: &Scope, target: DraftRef, change: Change) -> Result<Preview> {
+    if let Kind::Household(edit) = &change.kind {
+        use laravel::time::ToSpan;
+        let today = amsterdam_now()?.date();
+        let tomorrow = today.checked_add(1.days())?.to_string();
+        if edit.expires_today(&today.to_string()) || tomorrow[..7] != change.period {
+            let expiry =
+                super::calendar::instant(&tomorrow, "00:00").ok_or_else(unavailable)? - domain_now() + wall_now();
+            db::query!("UPDATE drafts SET expires_at=min(expires_at,{expiry}) WHERE chat_id={scope.chat_id} AND id={target.id} AND version={target.version}")
+                .update().await?;
+        }
+    }
     let impact = change.current_impact(scope).await?;
     let details = serde_json::to_string(&change)?;
     let figures = serde_json::to_string(&impact)?;
@@ -276,6 +297,38 @@ async fn load(scope: &Scope, target: DraftRef) -> Result<Option<Preview>> {
     )
     .select_one_as()
     .await
+}
+
+pub(super) async fn revise(scope: &Scope, target: DraftRef, change: Change) -> Result<Option<ReplySpec>> {
+    let Some(p) = load(scope, target).await? else {
+        return Ok(None);
+    };
+    if p.status != "open"
+        || p.expires_at <= wall_now()
+        || !matches!(p.impact, Figures::Household(_))
+        || !matches!(change.kind, Kind::Household(_))
+        || !change.valid()?
+    {
+        return Ok(None);
+    }
+    db::query!("UPDATE drafts SET amount_update_id={scope.update_id} WHERE chat_id={scope.chat_id} AND id={target.id} AND version={target.version}")
+        .update().await?;
+    replace(scope, target, change).await.map(Some)
+}
+
+// A balance is a dated observation. Reusing the old cash figure after another entry
+// would silently absorb that entry into a snapshot that never included it.
+async fn refresh_one(scope: &Scope, preview: Preview) -> Result<ReplySpec> {
+    let target = preview.target();
+    if let Kind::Household(edit) = &preview.details.kind
+        && matches!(**edit, planning::Edit::Setup { .. })
+    {
+        set_status(scope, target, "superseded").await?;
+        return ReplySpec::new(vec![turn::Part::Planning(planning::chat::Reply::Details(
+            "The household figures changed. I closed the old snapshot. Please confirm the current balance on /board before agreeing to new limits.".into()
+        ))]);
+    }
+    replace(scope, target, preview.details).await
 }
 
 pub(super) async fn expire(chat_id: i64, now: i64) -> Result<()> {
@@ -323,32 +376,64 @@ pub(super) async fn callback(scope: &Scope, target: DraftRef, action: Action) ->
         if turn::leased_callback(scope, None).await? != Some((target, turn::Action::Decision(action))) {
             return Ok(VoteResult::Ignored);
         }
-        if preview.expires_at <= wall_now() || preview.details.ends() < current_period()?.as_str() {
-            set_status(scope, target, "expired").await?;
-            return Ok(VoteResult::Ignored);
-        }
-        let (result, replies) = match action {
-            Action::Decline => {
-                set_status(scope, target, "declined").await?;
-                (VoteResult::Declined, vec![reply(Reply::Declined { target })?])
-            }
-            Action::EditAmount if !preview.details.editable() => return Ok(VoteResult::Ignored),
-            Action::EditAmount => {
-                set_status(scope, target, "editing").await?;
-                (VoteResult::Editing, vec![reply(Reply::Edit { target })?])
-            }
-            Action::Approve => vote(scope, preview).await?,
-        };
-        queue(scope, &format!("decision:{}", scope.update_id), &replies).await?;
-        Ok(result)
+        decide(scope, target, action, preview).await
     })
     .await
+}
+
+// The signed-in web request has already taken the household write lock.
+pub(super) async fn board_vote(scope: &Scope, target: DraftRef, approve: bool) -> Result<VoteResult> {
+    if !scope.is_current().await?
+        || db::query!(
+            "SELECT inbox_id FROM board_requests
+        WHERE chat_id={scope.chat_id} AND actor_id={scope.actor_id} AND inbox_id={scope.update_id}"
+        )
+        .scalar::<i64>()
+        .await?
+        .is_none()
+    {
+        return Ok(VoteResult::Ignored);
+    }
+    let Some(preview) = load(scope, target)
+        .await?
+        .filter(|p| p.status == "open" && matches!(p.impact, Figures::Household(_)))
+    else {
+        return Ok(VoteResult::Ignored);
+    };
+    decide(
+        scope,
+        target,
+        if approve { Action::Approve } else { Action::Decline },
+        preview,
+    )
+    .await
+}
+
+async fn decide(scope: &Scope, target: DraftRef, action: Action, preview: Preview) -> Result<VoteResult> {
+    if preview.expires_at <= wall_now() || preview.details.ends() < current_period()?.as_str() {
+        set_status(scope, target, "expired").await?;
+        return Ok(VoteResult::Ignored);
+    }
+    let (result, replies) = match action {
+        Action::Decline => {
+            set_status(scope, target, "declined").await?;
+            (VoteResult::Declined, vec![reply(Reply::Declined { target })?])
+        }
+        Action::EditAmount if !preview.details.editable() => return Ok(VoteResult::Ignored),
+        Action::EditAmount => {
+            set_status(scope, target, "editing").await?;
+            (VoteResult::Editing, vec![reply(Reply::Edit { target })?])
+        }
+        Action::Approve => vote(scope, preview).await?,
+    };
+    queue(scope, &format!("decision:{}", scope.update_id), &replies).await?;
+    Ok(result)
 }
 
 async fn vote(scope: &Scope, preview: Preview) -> Result<(VoteResult, Vec<ReplySpec>)> {
     let target = preview.target();
     if preview.details.current_impact(scope).await? != preview.impact {
-        let updated = replace(scope, target, preview.details).await?;
+        let updated = refresh_one(scope, preview).await?;
         return Ok((VoteResult::Refreshed, vec![updated]));
     }
     if !preview.allowed() {
@@ -381,6 +466,13 @@ async fn vote(scope: &Scope, preview: Preview) -> Result<(VoteResult, Vec<ReplyS
     set_status(scope, target, "applied").await?;
     let mut replies = vec![reply(Reply::Applied { target, revision: 0 })?];
     match &preview.impact {
+        Figures::Household(plan) => {
+            let Kind::Household(edit) = &change.kind else {
+                return Err(unavailable());
+            };
+            Box::pin(edit.apply(scope, target.id, plan)).await?;
+            replies.extend(refresh_goals(scope).await?);
+        }
         Figures::Savings(impact) => {
             impact.apply(scope, target, &change).await?;
             replies.extend(refresh_goals(scope).await?);
@@ -402,7 +494,7 @@ async fn apply(scope: &Scope, target: DraftRef, change: &Change) -> Result<Vec<R
     let period = &change.period;
     budget::advance(scope, period).await?;
     match change.kind {
-        Kind::Allocation(_) => return Err(unavailable()),
+        Kind::Allocation(_) | Kind::Household(_) => return Err(unavailable()),
         Kind::Hold => {
             db::query!(
                 "INSERT INTO reservations(chat_id,period,category,amount,purpose,decision_id)
@@ -479,7 +571,27 @@ pub(super) async fn refresh(scope: &Scope, balance: &Balance) -> Result<Vec<Repl
     let month = current_period()?;
     for p in proposals {
         if p.details.period >= month && Figures::Groceries(p.details.simulate(balance)?) != p.impact {
-            replies.push(replace(scope, p.target(), p.details).await?);
+            replies.push(refresh_one(scope, p).await?);
+        }
+    }
+    replies.extend(Box::pin(refresh_plans(scope)).await?);
+    Ok(replies)
+}
+
+pub(super) async fn refresh_plans(scope: &Scope) -> Result<Vec<ReplySpec>> {
+    let now = wall_now();
+    let month = current_period()?;
+    let proposals = db::query!(
+        "SELECT * FROM proposals WHERE chat_id={scope.chat_id} AND access_epoch={scope.access_epoch}
+        AND status='open' AND expires_at>{now} AND period>={month}
+        AND json_type(details,'$.kind.household')='object' ORDER BY proposal_id"
+    )
+    .select_as::<Preview>()
+    .await?;
+    let mut replies = vec![];
+    for p in proposals {
+        if p.details.current_impact(scope).await? != p.impact {
+            replies.push(refresh_one(scope, p).await?);
         }
     }
     Ok(replies)
@@ -498,9 +610,10 @@ pub(super) async fn refresh_goals(scope: &Scope) -> Result<Vec<ReplySpec>> {
     let mut replies = vec![];
     for p in proposals {
         if p.details.current_impact(scope).await? != p.impact {
-            replies.push(replace(scope, p.target(), p.details).await?);
+            replies.push(refresh_one(scope, p).await?);
         }
     }
+    replies.extend(Box::pin(refresh_plans(scope)).await?);
     Ok(replies)
 }
 
@@ -568,7 +681,7 @@ async fn record(scope: &Scope, id: i64) -> Result<Option<String>> {
         "Shared decision #{id} · version {} · {} Amsterdam\n{}",
         row.try_get::<i64>("version")?,
         date.strftime("%-d %B %Y at %H:%M"),
-        row.try_get::<String>("wording")?
+        scope.names().await?.decision(&row.try_get::<String>("wording")?)
     );
     let Figures::Groceries(impact) = serde_json::from_str(&row.try_get::<String>("impact")?)? else {
         return Ok(Some(text));
@@ -621,22 +734,29 @@ pub(super) async fn resolve(
     let Some(preview) = preview else {
         return Ok(None);
     };
+    let names = scope.names().await?;
     let change = &preview.details;
     let impact = &preview.impact;
     let month = budget::month(&change.period)?;
     match item {
         Reply::Applied { revision, .. } if preview.status == "applied" => {
+            if let Figures::Household(plan) = impact {
+                return Ok(Some(format!(
+                    "Agreed by both partners. No payment or booking was made.\n{}",
+                    plan.telegram(&names)
+                )));
+            }
             if let Figures::Savings(savings) = impact {
                 return Ok(Some(format!(
                     "Applied · {}\nNo actual deposit was recorded.",
-                    savings.describe(change)?
+                    savings.describe(change, Some(&names))?
                 )));
             }
             let balance = budget::snapshot(scope, &change.period).await?;
             *revision = balance.revision;
             let amount = euros(change.amount);
             let detail = match change.kind {
-                Kind::Allocation(_) => return Err(unavailable()),
+                Kind::Allocation(_) | Kind::Household(_) => return Err(unavailable()),
                 Kind::Hold => format!("Reserved {amount} for {}", change.purpose),
                 Kind::Limit => format!("Set the limit to {amount} · {}", change.purpose),
             };
@@ -697,7 +817,7 @@ pub(super) async fn resolve(
                 permitted,
             })
         };
-        if preview.allowed() {
+        if preview.allowed() && !matches!(impact,Figures::Household(plan) if plan.board_only) {
             button(Action::Approve, "Approve");
         }
         if change.editable() {
@@ -706,12 +826,29 @@ pub(super) async fn resolve(
         button(Action::Decline, "Decline");
     }
     let impact = match impact {
-        Figures::Savings(savings) => return Ok(Some(format!("{stage}\n{}", savings.describe(change)?))),
+        Figures::Household(plan) => {
+            let expires =
+                super::calendar::local(preview.expires_at - wall_now() + domain_now())?.strftime("%Y-%m-%d %H:%M");
+            let stage = if pending && plan.board_only {
+                "1 of 2 approved. Open /board to review."
+            } else {
+                stage
+            };
+            return Ok(Some(format!(
+                "{stage} · v{}\n{}\nExpires {expires} Amsterdam.\n{}#review-{}-{}",
+                target.version,
+                plan.telegram(&names),
+                laravel::url::to("/plan"),
+                target.id,
+                target.version
+            )));
+        }
+        Figures::Savings(savings) => return Ok(Some(format!("{stage}\n{}", savings.describe(change, Some(&names))?))),
         Figures::Groceries(impact) => impact,
     };
     let amount = euros(change.amount);
     let intent = match change.kind {
-        Kind::Allocation(_) => return Err(unavailable()),
+        Kind::Allocation(_) | Kind::Household(_) => return Err(unavailable()),
         Kind::Hold => format!("Reserve {amount} for {}", change.purpose),
         Kind::Limit => {
             let previous = impact.limit.map(euros).unwrap_or_else(|| "no limit".to_owned());

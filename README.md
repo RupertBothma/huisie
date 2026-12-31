@@ -29,6 +29,14 @@ The public walkthrough uses fictional figures, replayed Telegram replies and sim
 
 The private household checks a shared Google Calendar for conflicts. The separate rehearsal below uses fictional records and a disposable calendar to exercise calendar writes, reminders and recovery.
 
+## Private household and rehearsal
+
+For [Huisie Home](docs/production.md), use a dedicated household. Each partner sets up a verified passkey, then opens the board from `/board` or a phone shortcut. The agent can help after a pause in the group chat. It checks the calendar in read-only mode. The [private group guide](docs/production.md#from-conversation-to-shared-decision) explains the 15-minute follow-up window and which actions require approval.
+
+## Plan together in rehearsal
+
+Use [separate test accounts and a test calendar](docs/deployment.md#workos-for-rehearsal). Start with `/board` after both partners verify the group. Try the [seven journeys](docs/production.md#your-first-plan) using made-up numbers. The dinner scenario below uses rehearsal’s event-writing tools.
+
 ## Friday dinner for six
 
 In this [fictional example](docs/runbook.md#dinner-in-90-seconds), you save a note in Afrikaans. Months later, your partner asks about it in English.
@@ -69,6 +77,8 @@ Say you want to set aside **€45** for Friday’s dinner. After the first vote 
 Huisie tracks the amounts you record. It has no access to your bank.
 
 ## Try it locally
+
+To reproduce the public walkthrough, follow [Build the demo](demo/README.md). To inspect a trip calculation, start with the [Rust forecasts](src/household/planning/forecast.rs), [Telegram chart renderer](src/household/planning/assistant/timeline.rs) and [two-person follow-up test](tests/home.rs).
 
 The [dinner test](tests/journeys.rs) runs the dinner scenario with simulated services and checks that the plan survives a restart. You don’t need a Telegram bot, a calendar or API keys.
 
@@ -142,10 +152,10 @@ Run `cargo run --locked -- huisie:work` in a separate terminal with the same env
 
 ## Connect your own bot
 
-> **This is a prototype.** Use fictional records and a test calendar. Live requests use external services, and confirming a booking writes to Google Calendar. Keep credentials and personal information out of Git.
+> **For the rehearsal**, use fictional records and a test calendar. Confirming a rehearsal booking writes to Google Calendar. Keep credentials and personal information out of Git.
 
 The [deployment guide](docs/deployment.md) walks you through creating the Telegram bot, connecting a Google Calendar and setting up OpenAI and Deepgram on Fly Sprites. Once both partners [verify the group](docs/runbook.md#partner-verification-and-first-conversation), reply to the pinned welcome to start a new request.
 
-See the [operator runbook](docs/runbook.md) for reminders, recovery and [outstanding live checks](docs/runbook.md#live-evidence). If you don’t use RTK, omit `rtk` or `rtk proxy` from the commands in those guides.
+See the [operator runbook](docs/runbook.md) for reminders, recovery and [outstanding live checks](docs/runbook.md#live-evidence).
 
 [MIT license](LICENSE.md)

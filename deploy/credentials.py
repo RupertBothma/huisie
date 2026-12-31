@@ -47,6 +47,17 @@ def read_private(path):
         return json.load(f)
 
 
+def workos(data):
+    require(set(data) == {"WORKOS_CLIENT_ID", "HUISIE_EMAIL_A", "HUISIE_EMAIL_B"}
+            and all(isinstance(value, str) for value in data.values())
+            and re.fullmatch(r"client_[A-Za-z0-9_-]+", data["WORKOS_CLIENT_ID"])
+            and data["HUISIE_EMAIL_A"].casefold() != data["HUISIE_EMAIL_B"].casefold()
+            and all(re.fullmatch(r"[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+\.[a-zA-Z0-9-]+", data[key])
+                    and len(data[key]) <= 254 for key in ("HUISIE_EMAIL_A", "HUISIE_EMAIL_B")),
+            "Check the WorkOS client ID and two distinct household emails.")
+    return data
+
+
 def resolve(value):
     if not value.startswith("op://"):
         return value
@@ -105,7 +116,8 @@ def pair(updates, username):
                 and actor.get("is_bot") is False and actor.get("id", 0) > 0):
             markers[cmd].add((chat["id"], actor["id"]))
     a, b = markers.values()
-    require(len(a) == len(b) == 1, "Need one distinct sender per command in one new test group.")
+    b -= a
+    require(len(a) == len(b) == 1, "Need one /start sender and one other /partner sender in a single group.")
     (chat, first), (other, second) = next(iter(a)), next(iter(b))
     require(chat == other and first != second, "Use two people in the same private group.")
     return chat, first, second
@@ -120,7 +132,7 @@ def private_group(bot, chat):
             "The group must contain only both partners and the bot.")
 
 
-def discover(bot, interactive=False):
+def discover(bot, interactive=False, *, home=False):
     me = telegram(bot, "getMe")
     user = me.get("username", "")
     require(me.get("id") == int(bot.split(":")[0]) and me.get("is_bot") is True
@@ -128,7 +140,7 @@ def discover(bot, interactive=False):
             "Check the bot identity and enable Group Privacy with BotFather.")
     require(telegram(bot, "getWebhookInfo").get("url") == "", "Use a dedicated bot without a webhook.")
     if interactive:
-        print("In your new private group with only the two partners and the bot as a regular member:")
+        print("In your private group with only the two partners and the bot (regular member by default):")
         print(f"Partner A sends /start@{user}\nPartner B sends /partner@{user}")
         input("Press Return after both commands have been sent. ")
     # No offset, negative offset, or filtering. Keep all pending updates for the webhook.
@@ -137,17 +149,18 @@ def discover(bot, interactive=False):
     private_group(bot, chat)
     if interactive:
         print(f"Private group ID {chat}   Partner A {a}   Partner B {b}")
-        require(input("Are these the intended test accounts and group? Type yes to save. ") == "yes",
+        purpose = "private household" if home else "test"
+        require(input(f"Are these the intended {purpose} accounts and group? Type yes to save. ") == "yes",
                 "Telegram details were not saved.")
     return dict(TELEGRAM_BOT_TOKEN=bot, TELEGRAM_BOT_USERNAME=user, TELEGRAM_CHAT_ID=str(chat),
                 PARTNER_A_ID=str(a), PARTNER_B_ID=str(b))
 
 
-def collect(provider):
+def collect(provider, *, home=False):
     if provider == "telegram":
         print("Create a new bot with https://t.me/BotFather using /newbot. Keep Group Privacy enabled.")
         value = getpass.getpass("BotFather token or op:// reference (hidden): ").strip()
-        details = discover(token(resolve(value)), interactive=True)
+        details = discover(token(resolve(value)), interactive=True, home=home)
         details["TELEGRAM_BOT_TOKEN"] = value
         return details
     print("Use a new service account with the Calendar API enabled. Keep its JSON key outside the repo.")
@@ -158,7 +171,7 @@ def collect(provider):
     require(Path(__file__).resolve().parents[1] not in path.resolve().parents, "Move the key outside the repo.")
     info = account(read_private(path))
     print("Share only the selected secondary calendar with", info["client_email"],
-          "using Make changes and see event details (writer).")
+          "using See all event details (reader)." if home else "using Make changes and see event details (writer).")
     value = calendar_id(input("Secondary Calendar ID (Settings > Integrate calendar): ").strip())
     return {"GOOGLE_CALENDAR_ID": value, "account": info}
 

@@ -6,14 +6,27 @@ import { defineConfig, lazyPlugins } from 'vite-plus';
 
 export default defineConfig(({ isSsrBuild }) => ({
     lint: {
-        ignorePatterns: ['public/**', 'bootstrap/ssr/**', 'storage/**', 'target/**'],
+        ignorePatterns: [
+            'public/**',
+            'bootstrap/ssr/**',
+            'storage/**',
+            'target/**',
+            'demo/dist/**',
+            'demo/generated/**',
+        ],
         options: { denyWarnings: true, typeAware: true, typeCheck: true },
     },
     fmt: {
         printWidth: 120,
         tabWidth: 4,
         singleQuote: true,
-        ignorePatterns: ['**/*.md', 'docs/superpowers/plans/*.json', 'resources/views/**'],
+        ignorePatterns: [
+            '**/*.md',
+            'docs/superpowers/plans/*.json',
+            'resources/views/**',
+            'demo/dist/**',
+            'demo/generated/**',
+        ],
     },
     plugins: lazyPlugins(() => [
         laravel({

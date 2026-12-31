@@ -35,6 +35,16 @@ class Deployment(unittest.TestCase):
             with self.assertRaises(Stop):
                 s.openai_base()
 
+    def test_only_separate_workos_settings_can_enable_the_rehearsal_board(self):
+        def build(**extra):
+            with mock.patch.object(s, "openai_base", return_value=OPENAI + "/v1"):
+                return s.environment(Path("/private"), URL, GATEWAY, {**CONFIG, **extra})
+        self.assertNotIn("WORKOS_CLIENT_ID", build())
+        workos = dict(WORKOS_CLIENT_ID="client_demo", HUISIE_EMAIL_A="a@example.test", HUISIE_EMAIL_B="b@example.test")
+        self.assertEqual(build(workos=workos)["WORKOS_CLIENT_ID"], "client_demo")
+        with self.assertRaises(Stop):
+            build(workos=dict(workos, HUISIE_EMAIL_B="b@example.test\nAPP_DEBUG=true"))
+
     def test_gateway_must_be_connected_and_unambiguous(self):
         def match(base, status="connected"):
             return {"match": status, "connector": {"gateway_base_url": base}}
@@ -71,6 +81,9 @@ class Deployment(unittest.TestCase):
                 env = s.settings(release)
                 self.assertEqual(env["APP_ENV"], "demo")
                 self.assertEqual(env["APP_DEBUG"], "false")
+                self.assertEqual(env["SESSION_DRIVER"], "database")
+                self.assertEqual(env["SESSION_ENCRYPT"], "true")
+                self.assertNotEqual(env.get("HUISIE_DEMO_BOT_ADMIN"), "true")
                 self.assertEqual(env["APP_URL"], URL)
                 self.assertEqual(env["DATABASE_URL"], f"sqlite://{private}/demo.sqlite?mode=rw")
                 self.assertEqual(env["HUISIE_FICTIONAL_DATABASE_URL"], env["DATABASE_URL"])
@@ -90,6 +103,13 @@ class Deployment(unittest.TestCase):
                     s.install(release, URL, CONFIG)
                 self.assertEqual((private / "demo.sqlite").read_bytes(), b"already in use")
                 self.assertEqual(run.call_count, 3)
+
+    def test_admin_rehearsal_requires_explicit_opt_in(self):
+        with mock.patch.object(s, "openai_base", return_value=OPENAI + "/v1"):
+            for value in (False, "true", 1, True):
+                env = s.environment(Path("/home/sprite/huisie/private"), URL, GATEWAY,
+                                    dict(CONFIG, allow_demo_bot_admin=value))
+                self.assertEqual(env.get("HUISIE_DEMO_BOT_ADMIN") == "true", value is True)
 
     def test_bad_credentials_do_not_activate_or_leave_a_partial_install(self):
         with tempfile.TemporaryDirectory() as tmp:
