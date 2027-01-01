@@ -10,6 +10,8 @@ pub enum Entry {
         task: Option<String>,
         #[serde(skip)]
         trip: Option<Rule>,
+        #[serde(skip)]
+        saved_check: Option<String>,
     },
     Shortlist {
         previous: Vec<i64>,
@@ -225,8 +227,16 @@ impl Entry {
         let period = &today[..7];
         let now = domain_now();
         let id = match self {
-            Self::Idea { name, task, trip } => {
+            Self::Idea {
+                name,
+                task,
+                trip,
+                saved_check,
+            } => {
                 let id = idea(scope, name, task.as_deref(), l.state.cards.len()).await?;
+                if let Some(payload) = saved_check {
+                    db::query!("UPDATE goals SET saved_check={payload} WHERE chat_id={scope.chat_id} AND id={id} AND status='idea'").update().await?;
+                }
                 if let Some(rule) = trip {
                     db::query!(
                         "UPDATE goals SET target={rule.target},deadline={rule.deadline}

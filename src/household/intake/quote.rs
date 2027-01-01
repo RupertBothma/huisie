@@ -232,6 +232,21 @@ fn check_amounts(q: &mut chat::Question, checks: &mut Checks, messages: &[Source
         && amount(text.trim_end_matches(['.', '?', '!'])) != q.amount
         && !text.to_lowercase().split_whitespace().any(trip_label);
     if q.deposit.is_none() && q.cushion.is_none() {
+        // A verbatim, unambiguous “€55” is authoritative even when the model returned 55 cents.
+        if q.ask == chat::Ask::Afford
+            && !unsure
+            && speech.is_none()
+            && let [span] = amounts.as_slice()
+            && span.source.unwrap_or(source) == source
+            && span.text.starts_with('€')
+            && text.matches('€').count() == 1
+            && let Some((before, after)) = text.split_once(&span.text)
+            && !before.contains(|c: char| c.is_ascii_digit())
+            && !after.contains(|c: char| c.is_ascii_digit())
+            && let Some(quoted) = amount(&span.text)
+        {
+            q.amount = Some(quoted);
+        }
         let alternatives = options(text).filter(|_| !corrected_price(text, q.amount));
         let supported = match amounts.as_slice() {
             [span] if span.source.unwrap_or(source) == source => {
@@ -368,6 +383,11 @@ fn per_person_for_two(line: &str, audio: Option<&[Word]>) -> bool {
     {
         return false;
     }
+    party_of_two(line, audio)
+}
+
+pub(super) fn party_of_two(line: &str, audio: Option<&[Word]>) -> bool {
+    let lower = line.to_lowercase();
     let mut counts = line.split_whitespace().enumerate().filter(|(_, w)| {
         matches!(
             w.trim_matches(['.', ',', '?', '!']).to_lowercase().as_str(),

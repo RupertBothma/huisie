@@ -31,10 +31,10 @@ type Turn = {
 };
 type Outgoing = { text?: string; button?: string; voice?: string; photo?: string; reply_to?: number };
 const starters: [SymbolName, string][] = [
+    ['wallet', '€55 tickets, €30 sitter, €25 taxi. Can we afford it?'],
+    ['calendar', 'Any two hours free this weekend between noon and 4 pm?'],
+    ['goal', 'How much more do we need for our home deposit?'],
     ['plane', 'Could we go to Porto?'],
-    ['calendar', 'Are we free on Friday?'],
-    ['wallet', 'Can we afford €80 headphones?'],
-    ['goal', 'What are we saving for?'],
 ];
 const time = (seconds: number) =>
     new Date(seconds * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
@@ -534,8 +534,9 @@ export default function Chat({ room, messages }: { room: Room; messages: Turn[] 
                                         Hi {room.names.a} and {room.names.b}! 👋
                                     </p>
                                     <p>
-                                        I can check the calendar, see what you can afford and show how a new plan shifts
-                                        your goals. What’s on your mind?
+                                        Tell me what you’re planning. I’ll check your calendar, budget and savings
+                                        goals. Try the night out, then switch partners and ask “What if we walk home
+                                        instead?”
                                     </p>
                                 </div>
                                 <div className="options starters">

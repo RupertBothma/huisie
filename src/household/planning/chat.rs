@@ -480,6 +480,7 @@ pub(in crate::household) async fn callback(scope: &Scope, target: DraftRef, acti
                 name: r.name.clone(),
                 task: Some("Check the full cost and payment dates".into()),
                 trip: Some(r),
+                saved_check: None,
             },
             (Action::Save, Inquiry::Compare(edit)) => {
                 let name = match &edit {

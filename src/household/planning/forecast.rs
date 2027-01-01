@@ -469,6 +469,25 @@ pub fn baseline(state: &Snapshot) -> Check<Forecast> {
     Ok(schedule(state, &calendar(state)?, Strategy::Agreed))
 }
 
+/// Trial extra debits against today's actual balance, including any spending since setup.
+/// Do not reapply the opening balance as a profile edit would.
+pub(super) fn payments(state: &Snapshot, bills: &[Bill], less_spending: i64) -> Check<Forecast> {
+    let mut trial = state.clone();
+    let p = trial.profile.as_mut().ok_or("Check the household figures first.")?;
+    let end = add_months(day(p.next_pay.as_deref().ok_or("Confirm the next payday.")?)?, HORIZON)?;
+    if bills.is_empty() || bills.len() > 24 || !money(less_spending) || p.essentials < less_spending {
+        return Err("Check the payment terms.".into());
+    }
+    for bill in bills {
+        if !price(bill.amount) || bill.date < state.today || day(&bill.date)? >= end {
+            return Err("Check each amount and due date within the forecast.".into());
+        }
+    }
+    p.essentials -= less_spending;
+    p.bills.extend_from_slice(bills);
+    baseline(&trial)
+}
+
 pub fn purchase(state: &Snapshot, amount: i64) -> Check<Purchase> {
     if !price(amount) {
         return Err("Enter a positive price in euros.".into());

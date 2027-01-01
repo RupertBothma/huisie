@@ -16,7 +16,17 @@ We can try a new priority on the [shared Kanban board](https://rupertbothma.gith
 
 Try **“Are we free on Friday?”** as a voice note, or type a question of your own. The web chat runs the household agent with fictional finances and events. You can play both partners. No Telegram account needed.
 
-**New in [1.1 · Conversational Intelligence](docs/production.md#pick-up-where-you-left-off)**
+**New in [1.2 · The whole plan](docs/production.md#check-the-whole-plan)**
+
+> **Pip** · Can we afford €55 for the cinema?
+>
+> **Mo** · Add €30 for a sitter.
+>
+> **Pip** · And €25 for the taxi home. Does the whole night fit?
+
+Huisie checks all €110 against your monthly allowance and the lowest balance before payday. Either partner can ask **“What if we walk home instead?”** to check the €85 version. Try a time window, compare two prices, or see how a new monthly cost affects your savings.
+
+**Pick up where you left off**
 
 Start a €900 trip to Seville, check a €60 purchase, then say **“Back to Seville.”** Either partner can pick up where you left off, even in a different language. Try **“We’re two people. Is Saturday at 7 pm clear for dinner, and can we afford €80 each?”** Huisie checks both the calendar and the €160 total.
 
@@ -152,6 +162,14 @@ cargo test --locked --all-targets
 cargo test --locked --test journeys -- --test-threads=1
 python3 -B -Werror -m unittest discover -s deploy
 cargo build --locked --release
+```
+
+The [chat tests](tests/playground.rs) replay 78 fictional conversations through the real planner. CI scripts the model replies for six runs of seven partner conversations, [20 reference checks and 16 multi-item edits](tests/support/terra.rs). Each turn checks the speaker, reply and unchanged board.
+
+Before a release, you can rerun those same cases with GPT‑6.1 Terra on low reasoning. This uses a paid account with model access. Set `HUISIE_TERRA_EVAL_KEY` privately for that process only. The test uses a temporary database and prints one JSON record per turn. Review any missing or unexpected phrases alongside the full replies.
+
+```sh
+cargo test --locked --test playground live_terra_conversations -- --exact --ignored --nocapture
 ```
 
 [CI](.github/workflows/ci.yml) checks the scaffold frontend in a separate checkout. The household interface lives in Telegram.

@@ -1,7 +1,11 @@
 //! Group discussions can preview plans. Saving an idea or option requires an explicit action.
 mod context;
+mod costs;
 mod follow;
+mod payments;
 mod replies;
+mod slots;
+mod status;
 mod timeline;
 pub(in crate::household) mod watch;
 
@@ -36,6 +40,8 @@ fn clarification(lang: Language) -> &'static str {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Aside {
     Calendar,
+    Day(String),
+    Search(slots::Search),
     Slot {
         date: String,
         start: String,
@@ -99,7 +105,10 @@ impl Answer {
     }
 
     pub(crate) fn is_calendar(&self) -> bool {
-        matches!(self.aside, Some(Aside::Calendar | Aside::Slot { .. }))
+        matches!(
+            self.aside,
+            Some(Aside::Calendar | Aside::Day(_) | Aside::Search(_) | Aside::Slot { .. })
+        )
     }
 
     fn calendar(mut self) -> Self {
@@ -131,26 +140,7 @@ impl Answer {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Pair {
-    first: i64,
-    second: i64,
-    first_name: Option<String>,
-    second_name: Option<String>,
-    each: bool,
-}
-
-impl Pair {
-    fn per_person(unit: i64) -> Self {
-        Self {
-            first: unit,
-            second: unit,
-            first_name: None,
-            second_name: None,
-            each: true,
-        }
-    }
-}
+use costs::{Basket, together};
 
 #[derive(Default, Serialize, Deserialize)]
 struct Discussion {
@@ -166,8 +156,14 @@ struct Discussion {
     other: Option<(String, i64)>,
     #[serde(default)]
     pending_edit: Option<(Question, bool)>,
+    #[serde(default, alias = "pair", deserialize_with = "costs::read_basket")]
+    basket: Option<Basket>,
     #[serde(default)]
-    pair: Option<Pair>,
+    speaker: i64,
+    #[serde(default)]
+    projection: Option<payments::Projection>,
+    #[serde(default)]
+    quoted: Option<status::Quote>,
     current: Option<Inquiry>,
     earlier: Option<Inquiry>,
     earlier_saved: bool,
@@ -262,6 +258,11 @@ async fn agenda(scope: &Scope, first: &str, last: &str, lang: Language) -> Answe
         return which_dates(lang);
     }
     match calendar::agenda(scope, first, last, lang).await {
+        Ok(text) if first == last => {
+            let mut answer = plain(text);
+            answer.aside = Some(Aside::Day(first.to_string()));
+            answer
+        }
         Ok(text) => plain(text).calendar(),
         Err(_) => unavailable_calendar(lang),
     }
@@ -460,7 +461,9 @@ impl Discussion {
     }
 
     fn replace(&mut self, next: Inquiry) {
-        self.pair = None;
+        self.basket = None;
+        self.projection = None;
+        self.quoted = None;
         if trip(&next).is_none() {
             self.other = None;
             self.pending_edit = None;
@@ -501,26 +504,6 @@ impl Discussion {
         self.selected_earlier = false;
         self.current = Some(next);
         self.saved = None;
-    }
-
-    fn other_cost(&self, item: Option<&str>, adding: bool) -> Option<(i64, Option<String>)> {
-        if self.prompt != Prompt::None {
-            return None;
-        }
-        if adding && let Some(Inquiry::Buy { name, amount, .. }) = &self.current {
-            return item
-                .is_none_or(|n| !name.eq_ignore_ascii_case(n))
-                .then(|| (*amount, Some(name.clone())));
-        }
-        let pair = self.pair.as_ref()?;
-        let item = item?;
-        if pair.second_name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(item)) {
-            Some((pair.first, pair.first_name.clone()))
-        } else if pair.first_name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(item)) {
-            Some((pair.second, pair.second_name.clone()))
-        } else {
-            None
-        }
     }
 
     fn amount(&self, value: i64) -> Option<Inquiry> {
@@ -585,7 +568,8 @@ async fn save_idea(scope: Scope, id: i64, entry: Entry, lang: Language, source: 
         "{name} is as ’n idee gestoor. Geen geld toegewys nie."
     );
     let request = format!("telegram-idea-{id:016}");
-    let result = board::write(scope, &request, "", board::Write::Save { entry }).await?;
+    let revision = source.as_ref().map_or("", |d| d.revision.as_str());
+    let result = board::write(scope, &request, revision, board::Write::Save { entry }).await?;
     if let Some(error) = result["error"].as_str() {
         return Ok(plain(error));
     }
@@ -616,6 +600,7 @@ async fn save(scope: Scope, message: i64, mut d: Discussion) -> Result<Answer> {
                     name,
                     task: Some(watch::task(lang, amount)),
                     trip: None,
+                    saved_check: d.quoted.as_ref().map(crypt::encrypt).transpose()?,
                 },
                 lang,
                 Some(d),
@@ -731,8 +716,8 @@ async fn callback(scope: Scope, id: i64, message: i64, data: &str, old: Option<D
         "save" => return save(scope, message, d).await,
         "back" => return d.back(scope, id, Follow::Back, None).await,
         "watch" | "recheck" => return watch::act(scope, id, d, action).await,
-        "why" if d.pair.is_some() => {
-            let pair = d.pair.ok_or_else(unavailable)?;
+        "why" if d.basket.is_some() => {
+            let pair = d.basket.ok_or_else(unavailable)?;
             return together(&ledger::read(&scope).await?, id, pair, d.language, true);
         }
         "trip0" | "trip1" if d.prompt == Prompt::Destination => {
@@ -763,7 +748,7 @@ async fn callback(scope: Scope, id: i64, message: i64, data: &str, old: Option<D
     render(&scope, &l, id, d, action).await
 }
 
-fn focus(d: &Discussion, adding: bool) -> &'static str {
+fn guidance(d: &Discussion, adding: bool) -> &'static str {
     match d.prompt {
         Prompt::Deadline => "The partner is answering when a holiday’s final payment is due. Use follow_up.deadline.",
         Prompt::DepositBy => "The partner is giving the deposit due date. Use follow_up.deposit_by.",
@@ -774,11 +759,18 @@ fn focus(d: &Discussion, adding: bool) -> &'static str {
         Prompt::Idea => "The partner is naming an unfunded idea. Use idea.",
         Prompt::Purchase(_) => "A purchase price is missing. A new trip still uses holiday with the destination name.",
         Prompt::Paid => "The partner is clarifying the amount paid. Use follow_up.amount.",
-        _ if let Some(pair) = &d.pair => {
+        Prompt::Total => "The whole price is missing. Use follow_up.amount.",
+        Prompt::Destination => "Which trip should the proposed change apply to?",
+        _ if d.projection.is_some() => {
+            "A what-if is active. For a monthly cost, first debit date or goal contribution use plan.follow_up. Answer questions about this estimate with follow.why. Never assume a transaction."
+        }
+        _ if let Some(pair) = &d.basket => {
             if pair.each {
                 "The price per person and count of two are known. A safe price each is follow.action=per_person_limit."
+            } else if !pair.editable() {
+                "Use costs for alternatives, inclusion or a missing price. Keep any protected amount separate."
             } else {
-                "Two purchases and their prices are known. Checking both together (including before payday) is follow.action=both. Only a new price needs follow_up with the named item."
+                "There is an itemised preview. Use revise for edits. Checking the whole plan again is follow.action=both."
             }
         }
         _ if matches!(d.current, Some(Inquiry::Fact(Entry::Idea { .. }))) => {
@@ -880,6 +872,7 @@ pub(crate) async fn answer(scope: Scope, id: i64, input: Input, context: Context
                         id,
                         Entry::Idea {
                             name: args.into(),
+                            saved_check: None,
                             task: None,
                             trip: None,
                         },
@@ -927,6 +920,16 @@ pub(crate) async fn answer(scope: Scope, id: i64, input: Input, context: Context
             return idea(text.clone(), lang).await;
         }
         if let Some(value) = intake::parse_euros(text).filter(|v| price(*v)) {
+            if let Some(mut list) = d.basket.take() {
+                if list.needs_price() {
+                    return list.priced(&scope, id, &d, value).await;
+                }
+                if list.supply(value, scope.actor_id, id) {
+                    return together(&ledger::read(&scope).await?, id, list, lang, false);
+                }
+                d.basket = Some(list);
+                return Ok(d.repair(false).unwrap_or_else(|| costs::unknown(lang)));
+            }
             if d.other.is_some() && matches!(d.prompt, Prompt::None | Prompt::Destination) {
                 return respond(
                     scope,
@@ -1099,7 +1102,7 @@ async fn outing(
     {
         chat_reply(intake::conversation::Topic::WhichTime, false, lang)
     } else if let Some(hour) = &start {
-        match calendar::check_time(&scope, &day, hour, end.as_deref(), lang).await {
+        match calendar::check_time(&scope, &day, hour, end.as_deref(), None, lang).await {
             Ok((text, free)) => {
                 if let Some(until) = &end {
                     slot = Some(watch::Slot {
@@ -1141,7 +1144,13 @@ async fn outing(
             .filter(|v| price(*v) && !unsure);
         if let Some(value) = value {
             if per_person {
-                let mut both = together(&ledger::read(&scope).await?, id, Pair::per_person(value), lang, false)?;
+                let mut both = together(
+                    &ledger::read(&scope).await?,
+                    id,
+                    Basket::per_person(value, scope.actor_id, id),
+                    lang,
+                    false,
+                )?;
                 both.text = format!("{}\n{}", answer.text, both.text);
                 both.aside = answer.aside;
                 return Ok(both);
@@ -1195,7 +1204,11 @@ fn resolve_reference(request: Help, reference: Option<&str>, d: &Discussion, asi
         && (matches!(
             request,
             Help::Lookup { topic: Lookup::Bills } | Help::Follow { action: Follow::Why }
-        ) || matches!(unpriced, Some(Ask::Summary | Ask::FollowUp)))
+        ) || matches!(unpriced, Some(Ask::Summary | Ask::FollowUp))
+            || matches!(request, Help::Chat { .. })
+                && ["allow", "allowed", "included", "counted", "meegenomen", "ingereken"]
+                    .iter()
+                    .any(mentions))
         && ["forecast", "prognose", "voorspelling"].iter().any(mentions)
         && ["it", "that", "die", "dit", "dat"].iter().any(mentions)
     {
@@ -1204,7 +1217,7 @@ fn resolve_reference(request: Help, reference: Option<&str>, d: &Discussion, asi
     if unpriced == Some(Ask::Summary) {
         return Help::Lookup { topic: Lookup::Goals };
     }
-    if let Some(pair) = &d.pair
+    if let Some(pair) = &d.basket
         && let Some(action) = intake::conversation::pair_reference(text, pair.each)
         && (matches!(
             request,
@@ -1245,17 +1258,11 @@ async fn conversation(
         .last()
         .and_then(|(_, message)| intake::conversation::clear_reference(message));
     let reference = clear.filter(|_| messages.len() == 1).map(str::to_lowercase);
-    let adding = messages.last().is_some_and(|(_, (text, _, _))| {
-        let lower = text.to_lowercase();
-        let mut words = lower.split_whitespace().map(|w| w.trim_matches([',', '.', '?', '!']));
-        words.clone().any(|w| matches!(w, "also" | "ook" | "plus"))
-            && !words.any(|w| {
-                matches!(
-                    w,
-                    "instead" | "actually" | "correction" | "eerder" | "eigenlijk" | "eintlik"
-                )
-            })
-    });
+    let lines: Vec<_> = messages
+        .iter()
+        .map(|(actor, input)| intake::prices::Line::read(*actor, input))
+        .collect();
+    let line = lines.last().ok_or_else(unavailable)?;
     if let Some(text) = clear
         && (addressed && messages.len() == 1 || !addressed && (d.paused.is_some() || d.other.is_some()))
         && let Some((language, name)) = context::return_to(text)
@@ -1269,135 +1276,132 @@ async fn conversation(
     {
         return render(&scope, &ledger::read(&scope).await?, id, d, "").await.map(Some);
     }
-    let Some(reading) =
-        intake::conversation::listen(messages, focus(&d, adding), recent, addressed, aside.as_ref()).await?
-    else {
-        return Ok(if addressed {
-            d.repair(matches!(aside, Some(Aside::Retry)))
-        } else {
-            None
-        });
-    };
+    if let Some(basket) = &d.basket
+        && let Some(text) = &reference
+        && let Some(item) = basket.pick(text)
+    {
+        return basket.choose(&scope, id, &d, item, line).await.map(Some);
+    }
+    let focus = d.focus(line);
+    let reading = intake::conversation::listen(messages, &focus, recent, addressed, aside.as_ref()).await?;
+    // A direct question can still have a fully evidenced answer when the model abstains.
+    let abstained = reading.is_none();
+    if abstained && !addressed {
+        return Ok(None);
+    }
+    let reading = reading.unwrap_or_else(|| intake::conversation::Reading {
+        request: Help::Chat {
+            topic: intake::conversation::Topic::FinalTotal,
+        },
+        continuing: false,
+        photo: false,
+        suggest: false,
+        also: None,
+        language: intake::conversation::quick_language(&line.text),
+    });
     let lang = reading.language.unwrap_or(d.language);
     d.language = lang;
     let mut also = reading.also;
     let request = resolve_reference(reading.request, reference.as_deref(), &d, aside.as_ref());
-    let mut response = match request {
-        Help::Lookup { topic: Lookup::Goals } if let Some(text) = &reference => {
-            also = also.filter(|topic| *topic != Lookup::Goals);
-            goal_summary(&scope, id, text, d).await?
-        }
-        Help::Lookup { topic } => {
-            if also == Some(topic) {
-                also = None;
+    let mut response = if let Some(answer) = status::preview(&scope, id, line, &d, &request).await? {
+        also = also.filter(|topic| *topic != Lookup::Goals);
+        answer
+    } else if let Some(answer) = slots::preview(scope, id, line, &d, aside.as_ref(), &request).await? {
+        also = also.filter(|topic| *topic != Lookup::SpendingRoom && *topic != Lookup::NextEvent);
+        answer
+    } else if let Some(answer) = payments::preview(&scope, id, line, &d, &request).await? {
+        also = None;
+        answer
+    } else if let Some(answer) = costs::preview(&scope, id, &lines, &d, &request, reading.continuing).await? {
+        also = also.filter(|topic| *topic != Lookup::SpendingRoom);
+        answer
+    } else if abstained && !matches!(request, Help::Bill { .. }) {
+        return Ok(d.repair(matches!(aside, Some(Aside::Retry))));
+    } else {
+        match request {
+            Help::Lookup { topic: Lookup::Goals } if let Some(text) = &reference => {
+                also = also.filter(|topic| *topic != Lookup::Goals);
+                goal_summary(&scope, id, text, d).await?
             }
-            lookup(&scope, topic, None, lang).await?
-        }
-        Help::Dates { first, last, .. } => agenda(&scope, &first, last.as_ref().unwrap_or(&first), lang).await,
-        Help::Chat { topic } => chat_reply(topic, voice, lang),
-        Help::Bill { name } => {
-            if also == Some(Lookup::Bills)
-                && reference.as_deref().is_some_and(|s| {
-                    !["bills", "total", "totaal", "rekeningen", "rekeninge"]
-                        .iter()
-                        .any(|term| intake::locate(s, term).is_some())
-                })
-            {
-                also = None;
+            Help::Lookup { topic } => {
+                if also == Some(topic) {
+                    also = None;
+                }
+                lookup(&scope, topic, None, lang).await?
             }
-            let name = name.or(match aside {
-                Some(Aside::Bill(bill)) => Some(bill),
-                _ => None,
-            });
-            lookup(&scope, Lookup::Bills, Some(name.as_deref().unwrap_or_default()), lang).await?
-        }
-        Help::Outing(request) => {
-            if request.price.is_some() && also == Some(Lookup::SpendingRoom) {
-                also = None;
+            Help::Dates { first, last, .. } => agenda(&scope, &first, last.as_ref().unwrap_or(&first), lang).await,
+            Help::Chat { topic } => chat_reply(topic, voice, lang),
+            Help::Bill { name } => {
+                if also == Some(Lookup::Bills)
+                    && reference.as_deref().is_some_and(|s| {
+                        !["bills", "total", "totaal", "rekeningen", "rekeninge"]
+                            .iter()
+                            .any(|term| intake::locate(s, term).is_some())
+                    })
+                {
+                    also = None;
+                }
+                let name = name.or(match aside {
+                    Some(Aside::Bill(bill)) => Some(bill),
+                    _ => None,
+                });
+                lookup(&scope, Lookup::Bills, Some(name.as_deref().unwrap_or_default()), lang).await?
             }
-            outing(scope, id, request, d.pause_for(false), aside, lang).await?
-        }
-        Help::ForTwo { unit } => {
-            let value = match (unit, d.current) {
-                (Some(span), _) => intake::parse_euros(&span.text).ok_or_else(unavailable)?,
-                (
-                    None,
-                    Some(Inquiry::Buy {
-                        amount,
-                        reservation: None,
-                        ..
-                    }),
-                ) if d.prompt == Prompt::None => amount,
-                _ => return Ok(addressed.then(|| chat_reply(intake::conversation::Topic::FinalTotal, voice, lang))),
-            };
-            together(&ledger::read(&scope).await?, id, Pair::per_person(value), lang, false)?
-        }
-        Help::Together { first, second, name } => {
-            let a = match first {
-                Some(span) => intake::parse_euros(&span.text).map(|amount| (amount, None)),
-                None => d.other_cost(name.as_deref(), adding),
-            };
-            let b = intake::parse_euros(&second.text);
-            let Some(((a, first_name), b)) = a.zip(b) else {
-                return Ok(Some(chat_reply(intake::conversation::Topic::WhichPrices, voice, lang)));
-            };
-            together(
-                &ledger::read(&scope).await?,
-                id,
-                Pair {
-                    first: a,
-                    second: b,
-                    first_name,
-                    second_name: name.filter(|s| name_ok(s)),
-                    each: false,
-                },
-                lang,
-                false,
-            )?
-        }
-        Help::Idea { name } if name_ok(&name) => {
-            let mut idea = idea(name, lang).await?;
-            idea.useful_warning = true;
-            idea
-        }
-        Help::Idea { .. } => return Ok(None),
-        Help::Follow { action } => {
-            if matches!(action, Follow::PerPersonLimit | Follow::PriceLimit | Follow::Both)
-                && also == Some(Lookup::SpendingRoom)
-            {
-                also = None;
+            Help::Outing(request) => {
+                if request.price.is_some() && also == Some(Lookup::SpendingRoom) {
+                    also = None;
+                }
+                outing(scope, id, request, d.pause_for(false), aside, lang).await?
             }
-            follow(scope, id, d, action).await?
-        }
-        Help::Plan { question, checks }
-            if (adding || reading.continuing)
-                && matches!(question.ask, Ask::Afford | Ask::FollowUp)
-                && checks.missing.is_empty()
-                && !reading.photo
-                && !reading.suggest
-                && question.name.as_deref().is_some_and(name_ok)
-                && purchase_only(&question)
-                && let Some((first, first_name)) = d.other_cost(question.name.as_deref(), adding)
-                && let Some(second) = question.amount.filter(|v| price(*v)) =>
-        {
-            let pair = Pair {
-                first,
-                second,
-                first_name,
-                second_name: question.name,
-                each: false,
-            };
-            together(&ledger::read(&scope).await?, id, pair, lang, false)?
-        }
-        Help::Plan { question, checks } => {
-            let view = if reading.suggest {
-                "suggest"
-            } else if reading.photo {
-                "photo"
-            } else {
-                ""
-            };
-            respond(scope, id, question, checks, d, view, reading.continuing).await?
+            Help::ForTwo { unit } => {
+                let value = match (unit, d.current) {
+                    (Some(span), _) => intake::parse_euros(&span.text).ok_or_else(unavailable)?,
+                    (
+                        None,
+                        Some(Inquiry::Buy {
+                            amount,
+                            reservation: None,
+                            ..
+                        }),
+                    ) if d.prompt == Prompt::None => amount,
+                    _ => return Ok(addressed.then(|| chat_reply(intake::conversation::Topic::FinalTotal, voice, lang))),
+                };
+                together(
+                    &ledger::read(&scope).await?,
+                    id,
+                    Basket::per_person(value, scope.actor_id, id),
+                    lang,
+                    false,
+                )?
+            }
+            Help::Status { .. } => no_preview(lang),
+            Help::Together { .. } | Help::Costs { .. } | Help::Revise { .. } | Help::PickItem { .. } => {
+                chat_reply(intake::conversation::Topic::WhichPrices, voice, lang)
+            }
+            Help::Idea { name } if name_ok(&name) => {
+                let mut idea = idea(name, lang).await?;
+                idea.useful_warning = true;
+                idea
+            }
+            Help::Idea { .. } => return Ok(None),
+            Help::Follow { action } => {
+                if matches!(action, Follow::PerPersonLimit | Follow::PriceLimit | Follow::Both)
+                    && also == Some(Lookup::SpendingRoom)
+                {
+                    also = None;
+                }
+                follow(scope, id, d, action).await?
+            }
+            Help::Plan { question, checks } => {
+                let view = if reading.suggest {
+                    "suggest"
+                } else if reading.photo {
+                    "photo"
+                } else {
+                    ""
+                };
+                respond(scope, id, question, checks, d, view, reading.continuing).await?
+            }
         }
     };
     response.language = lang;

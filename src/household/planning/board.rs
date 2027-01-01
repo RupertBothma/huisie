@@ -258,7 +258,7 @@ async fn change(mut scope: Scope, request: &str, revision: &str, operation: &Wri
         && !matches!(
             operation,
             Write::Save {
-                entry: Entry::Idea { .. }
+                entry: Entry::Idea { saved_check: None, .. }
             }
         )
     {

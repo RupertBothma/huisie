@@ -31,7 +31,57 @@ fn subject_name(words: &str) -> &str {
     })
 }
 
+impl Aside {
+    pub(in crate::household) fn window(&self) -> Option<Value> {
+        Some(match self {
+            Self::Slot { date, start, end } => json!({"date":date,"start":start,"end":end}),
+            Self::Day(day) => json!({"day":day}),
+            Self::Search(search) => search.window(),
+            _ => return None,
+        })
+    }
+}
+
 impl Discussion {
+    // Deliberately project only what this turn can refer to. Never serialize the discussion into a prompt.
+    pub(super) fn focus(&self, line: &intake::prices::Line) -> String {
+        let mut instruction = guidance(self, costs::adding(line)).to_owned();
+        let mut preview = json!({});
+        if let Some(basket) = &self.basket {
+            preview = basket.focus(line);
+        } else if line.prices.len() > 1
+            && let Some(basket) = Basket::from_discussion(self)
+        {
+            preview = basket.focus(line);
+        } else if let Some(rule) = self.current.as_ref().and_then(trip) {
+            let dates = |r: &Rule| json!({"start":r.travel_start,"end":r.travel_end});
+            preview["trip"] = dates(rule);
+            if let Some(other) = self.earlier.as_ref().and_then(trip) {
+                preview["other_quote"] = dates(other);
+            }
+            if let Some((start, end)) = &self.alternative {
+                preview["alternative_dates"] = json!({"start":start,"end":end});
+            }
+        } else if let Prompt::Purchase(name) = &self.prompt {
+            preview["missing_price"] = json!(costs::label(name));
+        } else if let Some(Inquiry::Buy {
+            name,
+            reservation: None,
+            ..
+        }) = &self.current
+        {
+            preview["purchase"] = json!(costs::label(name));
+            if self.earlier.is_some() {
+                preview["earlier_quote"] = json!(true);
+            }
+        }
+        if preview != json!({}) {
+            instruction.push('\n');
+            instruction.push_str(&preview.to_string());
+        }
+        instruction
+    }
+
     // Only keep the reference. A side conversation must not renew an old preview.
     pub(super) fn pause_for(&self, holiday: bool) -> Option<i64> {
         let switching = if holiday { self.is_purchase() } else { self.is_trip() };
@@ -179,7 +229,7 @@ impl Discussion {
             .into()
         } else if self.prompt != Prompt::None && self.prompt != Prompt::Destination {
             ask_for(&self.prompt, lang).to_string()
-        } else if self.pair.is_some() {
+        } else if self.basket.is_some() {
             lang.pick(
                 "Which price changed? Please name the item and its new price.",
                 "Welke prijs is veranderd? Noem het artikel en de nieuwe prijs.",

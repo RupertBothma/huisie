@@ -37,7 +37,7 @@ impl Idea {
         else {
             return None;
         };
-        if d.pair.is_some() || d.prompt != Prompt::None {
+        if d.basket.is_some() || d.prompt != Prompt::None {
             return None;
         }
         Some(Self {
@@ -81,7 +81,7 @@ impl Idea {
         }
         if let Some(slot) = &self.slot {
             let (_, free) =
-                calendar::check_time(scope, &slot.day, &slot.from, Some(&slot.until), self.language).await?;
+                calendar::check_time(scope, &slot.day, &slot.from, Some(&slot.until), None, self.language).await?;
             if !free || ledger::read(scope).await?.revision != ledger.revision {
                 return Ok(Some(false));
             }
@@ -99,7 +99,10 @@ pub(super) async fn offer(scope: Scope, d: Discussion, mut answer: Answer) -> Re
     if !idea.matches(&ledger) || idea.expires()? <= wall_now() {
         return Ok(answer);
     }
-    let recheck = button(lang.pick("Check again", "Opnieuw checken", "Gaan weer na"), "recheck");
+    let recheck = button(
+        lang.pick("What changed?", "Wat is veranderd?", "Wat het verander?"),
+        "recheck",
+    );
     if playground::enabled() {
         return answer.row(vec![recheck]).remember(d);
     }
@@ -107,7 +110,7 @@ pub(super) async fn offer(scope: Scope, d: Discussion, mut answer: Answer) -> Re
         .purchase(idea.price, None)
         .is_ok_and(|p| p.fits == Some(false) || p.at_risk);
     if !blocked && idea.slot.as_ref().is_none_or(|slot| slot.free) {
-        return Ok(answer);
+        return answer.row(vec![recheck]).remember(d);
     }
     let price = lang.amount(idea.price);
     let condition = match &idea.slot {
@@ -146,9 +149,14 @@ pub(super) async fn act(scope: Scope, id: i64, d: Discussion, action: &str) -> R
         return Ok(plain(EXPIRED));
     }
     if action == "recheck" {
+        if let Some(card) = ledger.state.cards.iter().find(|c| c.rule.id == idea.goal)
+            && let Some(quote) = status::Quote::read(&scope, card).await?
+        {
+            return quote.recheck(&scope, &ledger, card, id, lang).await;
+        }
         let mut answer = render(&scope, &ledger, id, d, "").await?;
         if let Some(slot) = idea.slot {
-            let text = calendar::check_time(&scope, &slot.day, &slot.from, Some(&slot.until), lang)
+            let text = calendar::check_time(&scope, &slot.day, &slot.from, Some(&slot.until), None, lang)
                 .await
                 .map(|(text, _)| text)
                 .unwrap_or_else(|_| unavailable_calendar(lang).text);

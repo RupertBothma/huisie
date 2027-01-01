@@ -332,7 +332,7 @@ pub(super) async fn save_rule(scope: &Scope, rule: &Rule, rank: i64, period: &st
     };
     let changed = db::query!(
         "UPDATE goals SET name={rule.name},target={rule.target},deadline={rule.deadline},
-        monthly={rule.monthly},protected={rule.minimum},priority={rank},status={status}
+        monthly={rule.monthly},protected={rule.minimum},priority={rank},status={status},saved_check=NULL
         WHERE chat_id={scope.chat_id} AND id={id}"
     )
     .update()

@@ -1,7 +1,7 @@
 use super::{Field, Word, valid_time};
 use laravel::time::{ToSpan, civil::Date};
 
-fn cardinal(whole: &str) -> Option<i64> {
+pub(in crate::household) fn cardinal(whole: &str) -> Option<i64> {
     Some(if whole.bytes().all(|c| c.is_ascii_digit()) {
         whole.parse::<i64>().ok()?
     } else {
@@ -398,7 +398,7 @@ pub(super) fn clear_span(text: &str, words: &[Word], span: &str, field: Field) -
 }
 
 // A matching substring may leave out the least certain part of a number or time.
-fn complete(field: Field, words: &[&str], start: usize, end: usize) -> bool {
+pub(super) fn complete(field: Field, words: &[&str], start: usize, end: usize) -> bool {
     let at = |i: usize| words.get(i).map(|w| token(w).to_lowercase()).unwrap_or_default();
     let before = at(start.wrapping_sub(1));
     let after = at(end);
@@ -507,7 +507,7 @@ fn weekday(name: &str) -> Option<i8> {
     )
 }
 
-fn relative_day(name: &str, today: Date) -> Option<Date> {
+pub(in crate::household) fn relative_day(name: &str, today: Date) -> Option<Date> {
     let days = match name {
         "today" | "tonight" | "vandaag" | "vandag" | "vanaand" | "vanavond" => 0,
         "tomorrow" | "morgen" | "môre" => 1,
@@ -553,7 +553,7 @@ pub(super) fn availability(question: &str, today: Date) -> Option<(Date, String)
     Some((day, time))
 }
 
-pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, Date)> {
+pub(in crate::household) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, Date)> {
     let tokens: Vec<_> = text.split_whitespace().collect();
     let mut found = None;
     if text.contains(|c: char| c.is_ascii_digit()) {
@@ -598,7 +598,8 @@ pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, 
                 } else if matches!(before.as_str(), "last" | "vorige" | "after" | "before" | "na" | "voor") {
                     return None;
                 }
-                (day, day, 1 + usize::from(next))
+                let this = matches!(before.as_str(), "this" | "deze" | "hierdie") && weekday(&word).is_some();
+                (day, day, 1 + usize::from(next || this))
             }
         };
         // Two independent dates need the agent to interpret the range or ask a question.
@@ -610,7 +611,7 @@ pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, 
     found
 }
 
-pub(super) fn date_span(phrase: &str, value: &str, today: Date) -> bool {
+pub(in crate::household) fn date_span(phrase: &str, value: &str, today: Date) -> bool {
     let phrase = token(phrase);
     if spoken_date(phrase, value, today) {
         return true;
@@ -701,21 +702,60 @@ pub(super) fn spoken_date(phrase: &str, value: &str, today: Date) -> bool {
         [number, month] if !period => (*month, cardinal(number) == Some(i64::from(day.day()))),
         _ => return false,
     };
-    let months = [
-        "january januari januarie",
-        "february februari februarie",
-        "march maart",
-        "april",
-        "may mei",
-        "june juni junie",
-        "july juli julie",
-        "august augustus",
-        "september",
-        "october oktober",
-        "november",
-        "december desember",
-    ];
     day_matches
-        && name_index(&months, month) == Some(day.month() - 1)
+        && name_index(&MONTHS, month) == Some(day.month() - 1)
         && day.year() == today.year() + i16::from(day.month() < today.month())
+}
+
+const MONTHS: [&str; 12] = [
+    "january januari januarie",
+    "february februari februarie",
+    "march maart",
+    "april",
+    "may mei",
+    "june juni junie",
+    "july juli julie",
+    "august augustus",
+    "september",
+    "october oktober",
+    "november",
+    "december desember",
+];
+
+// Resolve one unambiguous date in a payment clause. Reject incompatible date references.
+pub(in crate::household) fn payment_day(phrase: &str, today: Date) -> Option<Date> {
+    let words: Vec<_> = phrase.split_whitespace().map(|w| token(w).trim_matches(':')).collect();
+    let mut result = None;
+    for (i, &word) in words.iter().enumerate() {
+        let before = i.checked_sub(1).and_then(|i| words.get(i)).copied().unwrap_or("");
+        let date = if let Some(month) = name_index(&MONTHS, word) {
+            let (day, after) = if let Some(d) = cardinal(before) {
+                (d, i + 1)
+            } else {
+                (cardinal(words.get(i + 1)?)?, i + 2)
+            };
+            let year = words
+                .get(after)
+                .filter(|s| s.len() == 4)
+                .and_then(|s| s.parse::<i16>().ok())
+                .unwrap_or(today.year() + i16::from(month + 1 < today.month()));
+            Date::new(year, month + 1, i8::try_from(day).ok()?).ok()?
+        } else if matches!(word, "now" | "nu" | "nou") {
+            today
+        } else if let Some(date) = relative_day(word, today) {
+            if matches!(before, "next" | "volgende" | "after" | "before" | "na" | "voor") {
+                return None;
+            }
+            date
+        } else if super::valid_date(word) {
+            word.parse::<Date>().ok()?
+        } else {
+            continue;
+        };
+        if date < today || result.is_some_and(|d| d != date) {
+            return None;
+        }
+        result = Some(date);
+    }
+    result
 }

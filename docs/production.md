@@ -1,4 +1,4 @@
-# Huisie Home 1.1 — Conversational Intelligence
+# Huisie Home 1.2 — The whole plan
 
 **New household?** [Set up Huisie with your agent](../SETUP.md). The guided installer creates a separate Sprite and an empty household. Return here for your first plan, backups and updates.
 
@@ -57,7 +57,28 @@ The web demo and Telegram understand the same planning questions. The web demo u
 
 “How much do we have left?” checks this month’s personal spending room. Today’s maximum can be lower if a purchase would take cash below your minimum before payday. In the demo, ask when the energy bill is due and whether it is included in the forecast. Questions about real income and bills open **Money** behind sign-in.
 
-Calendar times use Europe/Amsterdam. Giving only a start time checks that minute. Give an end time to check the full visit. Huisie can check the family calendar without revealing private event titles. It never makes a booking.
+Calendar times use Europe/Amsterdam. Giving only a start time checks that minute. Give an end time or a duration to check the full visit. Huisie can check the family calendar without revealing private event titles. It never makes a booking.
+
+### Check the whole plan
+
+Try a text or voice note. Either partner can supply the next detail. All amounts below are fictional and the result depends on the current household figures.
+
+| Try this | Follow up | What Huisie checks |
+| --- | --- | --- |
+| “€55 tickets, €30 sitter, €25 taxi. Can we afford it?” | “What if we walk home instead?” | €110 becomes €85. If the monthly allowance allows €140 but only €100 can safely leave the account today, a ride can cost up to €15. |
+| “€15 outbound taxi, €20 return taxi, €30 sitter. Does it fit?” | “The cab is €14 and the sitter is €33.” | Huisie asks which taxi. Either partner can say “the one home”. Both changes then take effect in the preview, bringing the total to €62. |
+| “Can we keep €30 aside for school lunches until payday?” | “Would €80 for dinner work?” | The protected amount counts in this preview. Say if it’s already budgeted. No money is reserved. |
+| “There are two of us. Dinner at €60 each or a picnic for €90 total?” | “How much is left if we choose the second one?” | Dinner costs €120. The picnic is a separate €90 option. |
+| “Can we find two hours for lunch this weekend between noon and 4 pm? €80 total.” | “Sunday only. We need to be done by three.” | The full interval on the shared calendar and the cost if paid today. The calendar remains read-only. |
+| “How much more do we need for our home deposit?” | “Could we save €100 more each month?” | The remaining target and the effect on other goals and the cushion. A blocked forecast won’t promise an earlier finish. |
+| “Could we add a €30 monthly gym membership?” | “The first payment is on 4 January.” | €360 a year. Give the first payment date for a forecast against the existing plan. |
+| “Can we afford a €120 table?” | “€30 now and €90 on 26 January, after payday.” | Both dated payments must add up to €120. A missing date needs clarification before a verdict. |
+
+You can add, drop and reprice several items in one message. If a price or item is missing, Huisie holds the other changes until either partner answers. “How would a €7 bus compare with the cab?” checks the alternative and keeps the original preview. A combined preview can’t be logged as one purchase.
+
+A named event such as “after brunch” can be resolved on the fictional calendar. In a private household, Huisie sees availability and asks when the event ends. If a calendar check fails, availability is unknown.
+
+**Did we agree to that?** Ask about a named idea or a recent purchase. Huisie checks the shared board for an idea, votes on a proposal, confirmed savings or a recorded expense. Saying “sounds good” in chat never signs off a plan. The same version still needs both approvals.
 
 ### Pick up where you left off
 
@@ -83,7 +104,9 @@ The conversation keeps one interrupted purchase or trip by reference. Returning 
 
 ### Follow up on a saved idea
 
-If a purchase doesn’t fit, tap **Save idea**. That adds an unfunded card. **Check again** runs the calculation against the current figures. In the web demo it stays inside that visitor’s session.
+Tap **Save idea** to add an unfunded card. Dates and cost can stay open. For a priced purchase the card keeps the amount as its next step. A separate encrypted record holds the date, amount, gap to the safe spending limit and any exact time window checked. It contains no voice note, chat transcript or private event title. Funding the idea clears that comparison. Earlier cards have no original check.
+
+Tap **What changed?** or ask “What changed for the bike?” Huisie compares the saved check with the current figures and rechecks any future slot. Unsaved previews expire after 15 minutes. In the web demo, saved cards are still local to one disposable session.
 
 In the private group, both partners must opt in with `/notifications`. Then tap **Tell us when it fits** on the saved idea. An outing with a verified start and end time checks that exact window too. A **budget only** label means availability isn’t part of the alert.
 
@@ -91,7 +114,7 @@ The existing worker checks the saved price against spending room, the cash minim
 
 Either partner can use **Cancel this alert** after the chat preview expires. `/stop` cancels all pending alerts. Re-enabling notifications won’t revive them. The reminder keeps encrypted check details separately from the chat and is excluded from backups. No money moves and no event is booked.
 
-### How 1.1 handles a conversation
+### How Huisie handles a conversation
 
 We used [REA](https://github.com/morluto/rea) to inspect six files from the [Rasa Open Source 3.6.21 wheel](https://pypi.org/project/rasa/3.6.21/) without running it. These design ideas became Rust behaviours shared by Telegram and the web demo.
 
@@ -137,7 +160,9 @@ For everyday purchases, tap **Check purchase** and reply with a price such as `4
 
 Both partners see amounts, goal titles and event previews. The [administrator bot receives ordinary messages](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) in this dedicated group. Huisie checks that only the two partners and the bot are present. It ignores forwarded messages. OpenAI can process group messages, voice transcripts and photos even if Huisie stays quiet. Deepgram transcribes voice notes. Keep unrelated private information out of the group and crop booking details before sending.
 
-For an automatic reply, Huisie uses up to six recent messages from the last two minutes, plus the active planning preview. It encrypts temporary context and excludes it from board backups. A direct reply can quote an older message. Telegram retains its own chat history. The ledger and forecast stay in Huisie. Structured commands with figures work without AI. `/stop` pauses opt-in alerts only.
+For an automatic reply, Huisie uses up to six recent messages from the last two minutes. A direct reply can quote an older message. The model may also see short item labels and temporary numbers, date or time choices and the outstanding question from the active preview. Prices in the messages are visible. Huisie keeps the earlier amounts from the stored preview, ledger and forecast local. Rust checks the suggested changes against the messages and calculates the result.
+
+Huisie encrypts temporary context and excludes it from board backups. Telegram retains its own chat history. Structured commands with figures work without AI. `/stop` pauses opt-in alerts only.
 
 Grant the household account read access only. Huisie Home requests [calendar.events.readonly](https://developers.google.com/workspace/calendar/api/auth) and blocks writes. It hides private event titles. Use separate identities for Home and rehearsal.
 

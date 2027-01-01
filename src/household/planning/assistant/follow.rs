@@ -178,7 +178,7 @@ pub(super) async fn follow(scope: Scope, id: i64, mut d: Discussion, action: Fol
         Back | BackToTrip | BackToPurchase => return d.back(scope, id, action, None).await,
         _ => (),
     }
-    if let Some(pair) = d.pair.take() {
+    if let Some(pair) = d.basket.take() {
         let l = ledger::read(&scope).await?;
         if matches!(action, Why | Both) {
             return together(&l, id, pair, lang, true);

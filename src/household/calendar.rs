@@ -341,23 +341,32 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
     })
 }
 
-pub(super) async fn check_time(
-    scope: &Scope,
-    date: &str,
-    from: &str,
-    to: Option<&str>,
-    lang: Language,
-) -> Result<(String, bool)> {
+// Private calendars expose only busy intervals. A name can resolve only on the fictional calendar.
+pub(super) fn event_end(date: Date, phrase: &str) -> Option<String> {
+    if !super::playground::enabled() {
+        return None;
+    }
+    let events = guest::events().ok()?;
+    let mut matched = events.iter().filter_map(|(start, event)| {
+        if local(*start).ok()?.date() != date {
+            return None;
+        }
+        let title = event["summary"].as_str()?.to_lowercase();
+        let name = title.split_once(' ').map_or(title.as_str(), |(_, name)| name);
+        (phrase == title || phrase == name).then_some(*start)
+    });
+    let start = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(local(start + 7200).ok()?.strftime("%H:%M").to_string())
+}
+
+async fn check_window(scope: &Scope, window: Window) -> Result<(Availability, String)> {
     if !scope.is_current().await? {
         return Err(unavailable());
     }
-    let start = instant(date, from).ok_or_else(unavailable)?;
-    let end = match to {
-        Some(until) => instant(date, until).ok_or_else(unavailable)?,
-        // A time without a duration asks about that minute only.
-        None => start + 60,
-    };
-    let window = Window { start, end };
+    let Window { start, end } = window;
     let day = local(start)?;
     if end <= start || end > next_midnight(&day)?.as_second() {
         return Err(unavailable());
@@ -381,6 +390,37 @@ pub(super) async fn check_time(
     if !scope.is_current().await? {
         return Err(unavailable());
     }
+    Ok((result, detail))
+}
+
+pub(super) async fn opening(scope: &Scope, window: Window, latest: i64) -> Result<Option<Window>> {
+    if window.end > latest {
+        return Ok(None);
+    }
+    match check_window(scope, window).await?.0 {
+        Availability::Unknown => Err(unavailable()),
+        Availability::Free => Ok(Some(window)),
+        Availability::Busy(alternative) => Ok(alternative.filter(|later| later.end <= latest)),
+    }
+}
+
+pub(super) async fn check_time(
+    scope: &Scope,
+    date: &str,
+    from: &str,
+    to: Option<&str>,
+    latest: Option<i64>,
+    lang: Language,
+) -> Result<(String, bool)> {
+    let start = instant(date, from).ok_or_else(unavailable)?;
+    let end = match to {
+        Some(until) => instant(date, until).ok_or_else(unavailable)?,
+        // A time without a duration asks about that minute only.
+        None => start + 60,
+    };
+    let window = Window { start, end };
+    let day = local(start)?;
+    let (result, detail) = check_window(scope, window).await?;
     let when = format!(
         "{} · {from}{}",
         lang.date(day.date(), "%A %-d %b"),
@@ -405,7 +445,13 @@ pub(super) async fn check_time(
                 "{when} is besig{detail}."
             );
             if to.is_some()
-                && let Some(later) = alternative
+                && let Some(later) = alternative.filter(|s| latest.is_none_or(|t| s.end <= t))
+                && local(later.start)?.offset() == local(later.end)?.offset()
+                && [later.start, later.end].iter().all(|t| {
+                    local(*t)
+                        .ok()
+                        .is_some_and(|v| instant(date, &v.strftime("%H:%M").to_string()) == Some(*t))
+                })
             {
                 let hours = format!(
                     "{}–{}",

@@ -369,6 +369,7 @@ pub(super) async fn idea(name: String, lang: Language) -> Result<Answer> {
         name: name.clone(),
         task: None,
         trip: None,
+        saved_check: None,
     };
     plain(say!(
         lang,
@@ -560,7 +561,7 @@ pub(super) async fn overview(scope: &Scope, l: &ledger::Ledger, finances: bool, 
             _ if rule.target.is_some_and(|t| t <= c.actual) => {
                 lang.pick("funded", "volledig gespaard", "ten volle gespaar").into()
             }
-            _ if plan.missing.is_some() => lang
+            _ if plan.missing.is_some() || plan.blocked.is_some() => lang
                 .pick("check your figures", "check je bedragen", "gaan die bedrae na")
                 .into(),
             _ => plan
@@ -639,35 +640,20 @@ pub(super) async fn decisions(scope: &Scope, lang: Language) -> Result<Answer> {
     ]))
 }
 
-pub(super) fn together(l: &ledger::Ledger, id: i64, pair: Pair, lang: Language, why: bool) -> Result<Answer> {
-    let (a, b) = (pair.first, pair.second);
-    let Some(total) = a.checked_add(b).filter(|v| price(*v)) else {
-        return Ok(chat_reply(intake::conversation::Topic::WhichPrices, false, lang));
-    };
-    let name = if pair.each {
-        format!("2 × {}", lang.amount(a))
-    } else {
-        format!("{} + {}", lang.amount(a), lang.amount(b))
-    };
-    let mut d = Discussion {
-        language: lang,
-        pair: Some(pair),
-        revision: l.revision.clone(),
-        ..Default::default()
-    };
-    purchase(l, id, &name, total, if why { "why" } else { "" }, &mut d).remember(d)
-}
-
-fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, view: &str, d: &mut Discussion) -> Answer {
+pub(super) fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, view: &str, d: &mut Discussion) -> Answer {
     let lang = d.language;
     let p = match l.purchase(amount, None) {
         Ok(p) => p,
         Err(e) => return plain(e),
     };
+    d.quoted = Some(status::Quote::new(l, &p, d.slot.clone()));
     let price = lang.amount(amount);
-    let label = if d.pair.is_some() {
+    let itemised = d.basket.as_ref().is_some_and(Basket::itemised);
+    let label = if itemised || d.basket.is_some() && name == price {
+        say!(lang, "{price} in total", "{price} in totaal", "{price} in totaal")
+    } else if d.basket.is_some() {
         format!("{price} ({name})")
-    } else if matches!(name, "Purchase" | "Aankoop") {
+    } else if matches!(name, "Purchase" | "Aankoop" | "Outing" | "Uitje" | "Uitstappie") {
         price.clone()
     } else {
         say!(lang, "{price} for {name}", "{price} voor {name}", "{price} vir {name}")
@@ -707,7 +693,7 @@ fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, view: &str, d:
                 );
             }
         } else {
-            if view != "why" || d.pair.is_some() {
+            if view != "why" || d.basket.is_some() {
                 lines.push(if max == 0 {
                     lang.pick(
                         "I’d hold off today.",
@@ -715,18 +701,8 @@ fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, view: &str, d:
                         "Ek sou vandag wag.",
                     )
                     .into()
-                } else if let Some(pair) = &d.pair
-                    && !pair.each
-                    && pair.first < max
-                    && let Some(item) = &pair.second_name
-                {
-                    let cap = lang.amount(max - pair.first);
-                    say!(
-                        lang,
-                        "Keep {item} to {cap} if you pay for both today.",
-                        "Houd {item} op maximaal {cap} als je beide vandaag betaalt.",
-                        "Hou {item} by {cap} as julle albei vandag betaal."
-                    )
+                } else if let Some(suggestion) = d.basket.as_ref().and_then(|b| b.suggestion(max, lang)) {
+                    suggestion
                 } else {
                     say!(
                         lang,
@@ -767,7 +743,10 @@ fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, view: &str, d:
                     "Met {label} sal julle die maand se perk met {left} oorskry."
                 ));
             }
-            if max > 0 && d.pair.is_none() {
+            if itemised {
+                lines.rotate_left(1);
+            }
+            if max > 0 && d.basket.is_none() {
                 d.choices = vec![max];
             }
         }
@@ -805,8 +784,11 @@ fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, view: &str, d:
     }
     let why = button(lang.pick("Show why", "Waarom?", "Hoekom?"), "why");
     // A combined check must never open a draft for one purchase.
-    if d.pair.is_some() {
-        return plain(lines.join(" ")).row(vec![why]);
+    if let Some(basket) = &d.basket {
+        let mut reply = plain(lines.join(" ")).row(vec![why]);
+        reply.useful_warning = p.fits == Some(false) && p.maximum.is_some();
+        basket.explain(&mut reply, lang, view == "why");
+        return reply;
     }
     let mut actions = vec![button(
         lang.pick("Try another price", "Andere prijs", "Ander prys"),
@@ -1177,6 +1159,7 @@ pub(super) async fn render(
     };
     let lang = d.language;
     d.reference = id;
+    d.speaker = scope.actor_id;
     if let Inquiry::Trip { rule, cushion } | Inquiry::Compare(Edit::Holiday { rule, cushion }) = &current {
         d.pending.retain(|term| match term {
             Prompt::Total => rule.target.is_none(),

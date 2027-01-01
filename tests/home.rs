@@ -2546,7 +2546,17 @@ async fn a_calendar_detour_keeps_the_other_partners_trip_in_focus(app: Applicati
         assert!(sent);
     }
     model.assert_prompted_times(3);
-    model.assert_prompted(|p| p.text().contains("€1,500 instead") && p.text().contains("There is an active trip"));
+    model.assert_prompted(|p| {
+        let prompt = p.text();
+        let data = prompt.split_once("Active preview:").unwrap().1;
+        data.contains("€1,500 instead")
+            && data.contains("There is an active trip")
+            && data.contains("2027-05-08")
+            && data.contains("2027-05-15")
+            && !data.contains("€1,200")
+            && !data.contains("120000")
+            && !data.contains("€300")
+    });
     let answer = last_message(&group);
     let summary = answer["text"].as_str().unwrap();
     for phrase in [
@@ -3477,7 +3487,7 @@ async fn shared_calendar_hours_are_private_and_can_only_be_reused_while_fresh(ap
         interpreted(json!({"outing":{"day":"2027-05-08","same_time":true,
         "checks":{"uncertain":[],"evidence":[{"field":"date","text":"Saturday"}]}}}))
     };
-    let _model = ConversationAgent::fake()
+    let model = ConversationAgent::fake()
         .reply(interpreted(json!({"outing":{"day":"2027-05-09","start":"12:00","end":"14:00","same_time":false,
             "checks":{"uncertain":[],"evidence":[{"field":"date","text":"Sunday"},{"field":"time","text":"between twelve and two in the afternoon"}]}}})))
         .reply(interpreted(json!({"chat":{"topic":"which_time"}})))
@@ -3523,12 +3533,26 @@ async fn shared_calendar_hours_are_private_and_can_only_be_reused_while_fresh(ap
     let message = last_message(&group);
     let text = message["text"].as_str().unwrap();
     assert!(text.contains("Which dates") && !text.contains("12:00"), "{text}");
+    model.assert_prompted(|p| {
+        let prompt = p.text();
+        let data = prompt.split_once("Active preview:").unwrap().1;
+        data.contains("17:00?")
+            && data.contains("2027-05-08")
+            && data.contains("12:00")
+            && data.contains("14:00")
+            && !data.contains("do not share")
+    });
     app.travel(16.minutes());
     command(&app, 5, 11, "@HomeBot Same time on Saturday?").await;
     assert!(work_once().await?);
     let message = last_message(&group);
     let text = message["text"].as_str().unwrap();
     assert!(text.contains("Which time") && !text.contains("12:00"), "{text}");
+    model.assert_prompted(|p| {
+        let prompt = p.text();
+        let data = prompt.split_once("Active preview:").unwrap().1;
+        data.contains("Same time on Saturday?") && !data.contains("Calendar window:") && !data.contains("12:00")
+    });
     Ok(())
 }
 
@@ -3627,12 +3651,17 @@ async fn conversation_provider_gets_the_question_and_evidence_schema_without_pri
     let body = sent.iter().find(|r| r.url().ends_with("/v1/responses")).unwrap().data();
     assert_eq!(body["store"], false);
     assert_eq!(body["text"]["format"]["strict"], true);
+    assert_eq!(body["reasoning"]["effort"], "low");
     assert!(body.get("tools").is_none());
     let schema = body["text"]["format"]["schema"]["properties"]["request"].to_string();
     for field in [
         "outing",
         "same_time",
         "together",
+        "revise",
+        "targets",
+        "reference",
+        "pick_item",
         "for_two",
         "follow",
         "both",
@@ -4102,5 +4131,460 @@ async fn stop_or_one_cancel_retires_deferred_idea_checks_permanently(app: Applic
             .len(),
         2
     );
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn time_search_in_a_group_keeps_private_events_private_and_rechecks_updated_bounds(
+    app: Application,
+) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    setup_chat_finances(&app).await;
+    let group = group_with_role(json!({"type":"supergroup","id":-70}), "administrator").with(
+        "http://127.0.0.1:1/calendar/v3/calendars/family/events*",
+        client::sequence().push(json!({"accessRole":"reader","timeZone":"Europe/Amsterdam","items":[
+                {"id":"private","start":{"dateTime":"2027-01-03T11:00:00+01:00"},
+                    "end":{"dateTime":"2027-01-03T13:00:00+01:00"},"status":"confirmed","summary":"do not share"}],"nextSyncToken":"fixture"}))
+            .push(json!({"accessRole":"reader","timeZone":"Europe/Amsterdam","items":[],"nextSyncToken":"fixture"}))
+            .push(503u16)
+            .when_empty(client::failed_connection()),
+    );
+    let which = || interpreted(json!({"chat":{"topic":"which_time"}}));
+    let _model = ConversationAgent::fake()
+        .reply(which())
+        .reply(which())
+        .reply(which())
+        .reply(which())
+        .prevent_stray_prompts();
+    for (id, text, expected) in [
+        (
+            1,
+            "@HomeBot Can we find two hours on Sunday between 12:00 and 15:00?",
+            "13:00–15:00",
+        ),
+        (
+            2,
+            "@HomeBot Can we take an hour for a walk after brunch this Sunday?",
+            "What time does that event finish",
+        ),
+        (3, "@HomeBot It ends at 13:15.", "13:15–14:15"),
+        (
+            4,
+            "@HomeBot Are we free for two hours on Sunday starting at 17:00?",
+            "couldn’t reach",
+        ),
+    ] {
+        command(&app, id, 11 + id % 2, text).await;
+        assert!(work_once().await?);
+        let message = last_message(&group);
+        let reply = message["text"].as_str().unwrap();
+        assert!(reply.contains(expected) && !reply.contains("do not share"), "{reply}");
+        if id == 2 {
+            assert_eq!(
+                group.sent().iter().filter(|r| r.url().contains("calendar/v3")).count(),
+                1
+            )
+        }
+        if id == 4 {
+            assert!(!reply.contains("clear"))
+        }
+    }
+    group.assert_not_sent(|r| r.url().contains("calendar/v3") && (r.method() != "GET" || r.url().contains("summary")));
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn group_checks_the_last_agreed_costs_once_at_commitment(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    app.command("huisie:finance-demo").await.assert_successful();
+    let group = household_chat();
+    let quiet = || Participation {
+        moment: Moment::Quiet,
+        source: 0,
+        request: None,
+        language: None,
+        also: None,
+    };
+    let commitment = || Participation {
+        moment: Moment::Suggest,
+        ..interpreted(json!({"costs":{"action":"combine","items":["tickets","sitter","taxi"]}}))
+    };
+    let _model = ConversationAgent::fake()
+        .reply(quiet())
+        .reply(quiet())
+        .reply(commitment())
+        .reply(commitment())
+        .reply(commitment())
+        .prevent_stray_prompts();
+    command(&app, 1, 11, "We haven’t had a night out in ages.").await;
+    app.travel(9.seconds());
+    assert!(!work_once().await?);
+    command(&app, 2, 12, "Tickets are €55.").await;
+    command(&app, 3, 11, "Plus €30 for a sitter.").await;
+    command(&app, 4, 12, "And a taxi for €25.").await;
+    command(&app, 5, 11, "I'm happy with that").await;
+    app.travel(9.seconds());
+    assert!(!work_once().await?);
+    command(&app, 6, 12, "I’ll get the tickets.").await;
+    app.travel(7.seconds());
+    assert!(!work_once().await?);
+    app.travel(2.seconds());
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.contains("€110") && text.contains("€10 below") && text.contains("€15"),
+        "{response}"
+    );
+    assert_eq!(response["reply_parameters"]["message_id"], 6);
+    assert_eq!(response["disable_notification"], true);
+    assert!(!response.to_string().contains("#purchase-"));
+    command(&app, 7, 11, "I'll order now.").await;
+    app.travel(9.seconds());
+    assert!(!work_once().await?);
+    app.travel(16.minutes());
+    for (n, line) in [
+        "Tickets are €55",
+        "Plus €30 for a sitter",
+        "And €25 for the taxi",
+        "I'll get the tickets",
+        "Wait, let's walk home instead.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        command(&app, 8 + n as i64, 11 + n as i64 % 2, line).await;
+    }
+    app.travel(9.seconds());
+    assert!(!work_once().await?);
+    assert_eq!(group.sent().iter().filter_map(telegram_message).count(), 1);
+    let state = board(&app, 2).await;
+    assert!(state["expenses"].as_array().unwrap().is_empty());
+    assert!(state["reviews"].as_array().unwrap().is_empty());
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn decision_status_follows_saved_terms_and_two_real_votes(app: Application) -> Result<()> {
+    use app::household::{
+        planning::{Edit, Rule, Stage},
+        worker::work_once,
+    };
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    setup_chat_finances(&app).await;
+    let group = household_chat();
+    let status = || interpreted(json!({"status":{"name":"bike"}}));
+    let _model = ConversationAgent::fake()
+        .reply(planning_reply(
+            json!({"ask":"afford","amount":7500,"name":"bike"}),
+            "€75",
+        ))
+        .reply(status())
+        .reply(status())
+        .reply(status())
+        .reply(status())
+        .prevent_stray_prompts();
+    command(&app, 1, 11, "@HomeBot Is €75 for a bike affordable?").await;
+    assert!(work_once().await?);
+    tap(&app, 2, 12, 100, "h:save").await;
+    assert!(work_once().await?);
+    let status_button = last_message(&group);
+    button(&status_button, "What changed?");
+    let payload = db::query!("SELECT saved_check FROM goals WHERE name='bike'")
+        .scalar::<String>()
+        .await?
+        .unwrap();
+    assert!(!payload.contains("amount") && !payload.contains("2027-01-02"));
+    let saved: Value = laravel::crypt::decrypt(&payload)?;
+    assert_eq!(saved, json!({"date":"2027-01-02","amount":7500,"gap":0,"slot":null}));
+    let goal = board(&app, 2).await["ledger"]["state"]["cards"][0]["rule"]["id"]
+        .as_i64()
+        .unwrap();
+    change(
+        &app,
+        1,
+        json!({"action":"save","entry":{"kind":"purchase","amount":9000,"name":"Radio"}}),
+    )
+    .await;
+    app.travel(16.minutes());
+    command(&app, 3, 11, "@HomeBot What changed for the bike?").await;
+    assert!(work_once().await?);
+    let check = last_message(&group);
+    let text = check["text"].as_str().unwrap();
+    assert!(
+        text.contains("When saved")
+            && text.contains("within budget")
+            && text.contains("€25 over")
+            && text.contains("€50"),
+        "{text}"
+    );
+    change(
+        &app,
+        1,
+        json!({"action":"submit","edit":Edit::Fund{rule: Rule {
+            id:goal,name:"bike".into(),status:Stage::Active,target:Some(7500),monthly:2500,..Default::default()
+        }}}),
+    )
+    .await;
+    let review = board(&app, 2).await["reviews"][0].clone();
+    for (i, expected) in ["0/2 approvals", "1/2 approvals", "Both approved"]
+        .into_iter()
+        .enumerate()
+    {
+        let before = board(&app, 2).await;
+        command(&app, 4 + i as i64, 12, "@HomeBot Did we agree to the bike?").await;
+        assert!(work_once().await?);
+        let answer = last_message(&group);
+        let text = answer["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{expected} → {text}");
+        let after = board(&app, 2).await;
+        assert_eq!(before["reviews"], after["reviews"]);
+        assert_eq!(before["ledger"], after["ledger"]);
+        if i < 2 {
+            assert!(
+                text.contains("nothing set aside") && !text.contains("Both approved"),
+                "{text}"
+            );
+            change(
+                &app,
+                i as i64 + 1,
+                json!({"action":"vote","approve":true,"target":{"id":review["id"],"version":review["version"]}}),
+            )
+            .await;
+        }
+    }
+    assert_eq!(
+        db::query!("SELECT count(*) FROM goals WHERE saved_check IS NOT NULL")
+            .scalar::<i64>()
+            .await?,
+        Some(0)
+    );
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn an_unclear_voice_price_cannot_make_the_other_costs_look_affordable(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    let chat = household_chat().with(
+        "*/v1/listen?*",
+        words(
+            "can we afford 55 euros for tickets plus 30 euros for the sitter and 25 euros for a taxi",
+            "25",
+        ),
+    );
+    let _model = ConversationAgent::fake()
+        .reply(interpreted(
+            json!({"costs":{"action":"combine","items":["tickets","sitter","taxi"]}}),
+        ))
+        .prevent_stray_prompts();
+    setup_chat_finances(&app).await;
+    let before = board(&app, 2).await;
+    send(
+        &app,
+        6,
+        12,
+        json!({"voice":{"file_id":"voice"}}),
+        chat_message(25, 13, json!({})),
+    )
+    .await;
+    assert!(work_once().await?);
+    let response = last_message(&chat);
+    let reply = response["text"].as_str().unwrap();
+    assert!(
+        reply.contains('?') && !reply.contains("fits") && !reply.contains("€110") && !reply.contains("€85"),
+        "{reply}"
+    );
+    let after = board(&app, 2).await;
+    for key in ["available", "ledger", "expenses", "reviews", "options"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn the_agent_gets_only_preview_labels_and_new_prices_across_speakers(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    setup_chat_finances(&app).await;
+    let group = household_chat();
+    let before = board(&app, 1).await;
+    let model = ConversationAgent::fake()
+        .reply(interpreted(
+            json!({"costs":{"action":"combine","items":["outbound taxi","return taxi","sitter"]}}),
+        ))
+        .reply(interpreted(json!({"revise":{"decision":"clarify","changes":[
+            {"op":"replace","targets":[1,2],"price":1,"reference":"cab"},
+            {"op":"replace","targets":[3],"price":2,"reference":"sitter"}
+        ]}})))
+        .reply(interpreted(json!({"pick_item":{"item":2,"reference":"rit terug"}})))
+        .prevent_stray_prompts();
+    command(
+        &app,
+        1,
+        11,
+        "@HomeBot €16 outbound taxi, €21 return taxi, €34 sitter. Can we afford it?",
+    )
+    .await;
+    assert!(work_once().await?);
+    command(&app, 2, 12, "@HomeBot The cab is €14 and the sitter is €33.").await;
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let question = response["text"].as_str().unwrap();
+    assert!(
+        question.contains("outbound taxi")
+            && question.contains("return taxi")
+            && question.contains("€14")
+            && !question.contains("fits"),
+        "{question}"
+    );
+    model.assert_prompted(|p| {
+        let prompt = p.text();
+        let data = prompt.split_once("Active preview:").unwrap().1;
+        data.contains("The cab is €14")
+            && data.contains(r#""id":2,"name":"return taxi""#)
+            && data.contains(r#""id":2,"quote":"€33""#)
+            && [
+                "€16",
+                "€21",
+                "€34",
+                "€71",
+                "300000",
+                "200000",
+                "do not share",
+                "revision",
+                "actor",
+                "turn\"",
+            ]
+            .iter()
+            .all(|secret| !data.contains(secret))
+    });
+    command(&app, 3, 11, "@HomeBot Die rit terug").await;
+    assert!(work_once().await?);
+    let result = last_message(&group);
+    assert!(result["text"].as_str().unwrap().contains("€63"), "{result}");
+    assert!(!result.to_string().contains("#purchase-"));
+    model.assert_prompted(|p| {
+        let prompt = p.text();
+        let data = prompt.split_once("Active preview:").unwrap().1;
+        data.contains("Die rit terug") && data.contains(r#""choose_item":[1,2]"#) && !data.contains('€')
+    });
+    model.assert_prompted_times(3);
+    let after = board(&app, 2).await;
+    for key in ["available", "ledger", "options", "reviews", "expenses"] {
+        assert_eq!(before[key], after[key], "{key}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn an_uncertain_voice_edit_leaves_every_item_in_place(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    setup_chat_finances(&app).await;
+    let group = household_chat().with(
+        "*/v1/listen?*",
+        words("drop the cab and make the sitter 35 euros", "35"),
+    );
+    let _model = ConversationAgent::fake()
+        .reply(interpreted(
+            json!({"costs":{"action":"combine","items":["cinema","babysitter","taxi home"]}}),
+        ))
+        .reply(interpreted(json!({"revise":{"decision":"edit","changes":[
+            {"op":"remove","targets":[3],"price":null,"reference":"cab"},
+            {"op":"replace","targets":[2],"price":1,"reference":"sitter"}
+        ]}})))
+        .prevent_stray_prompts();
+    command(
+        &app,
+        1,
+        11,
+        "@HomeBot €55 cinema, €30 babysitter, €25 taxi home. Can we afford it?",
+    )
+    .await;
+    assert!(work_once().await?);
+    send(
+        &app,
+        2,
+        12,
+        json!({"voice":{"file_id":"voice"}}),
+        chat_message(100, 13, json!({})),
+    )
+    .await;
+    assert!(work_once().await?);
+    let reply = last_message(&group);
+    let text = reply["text"].as_str().unwrap();
+    assert!(
+        text.contains('?') && !text.contains("fits") && !text.contains("€90"),
+        "{text}"
+    );
+    command(&app, 3, 11, "@HomeBot Why?").await;
+    assert!(work_once().await?);
+    let reply = last_message(&group);
+    let text = reply["text"].as_str().unwrap();
+    assert!(
+        text.contains("€110") && text.contains("taxi home €25") && text.contains("babysitter €30"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn a_cost_selection_cannot_apply_a_pending_edit_to_a_changed_plan(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    setup_chat_finances(&app).await;
+    let group = household_chat();
+    let model = ConversationAgent::fake()
+        .reply(interpreted(
+            json!({"costs":{"action":"combine","items":["train tickets","concert tickets","hotel"]}}),
+        ))
+        .reply(interpreted(json!({"revise":{"decision":"clarify","changes":[
+            {"op":"remove","targets":[1,2],"price":null,"reference":"tickets"},
+            {"op":"replace","targets":[3],"price":1,"reference":"hotel"}
+        ]}})))
+        .prevent_stray_prompts();
+    command(
+        &app,
+        1,
+        11,
+        "@HomeBot €15 train tickets, €20 concert tickets, €55 hotel. Can we afford it?",
+    )
+    .await;
+    assert!(work_once().await?);
+    command(&app, 2, 12, "@HomeBot Remove the tickets and make the hotel €50.").await;
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    assert!(
+        response["text"]
+            .as_str()
+            .unwrap()
+            .contains("train tickets or concert tickets"),
+        "{response}"
+    );
+    change(
+        &app,
+        1,
+        json!({"action":"save","entry":{"kind":"purchase","name":"Groceries","amount":9000,"reservation":null}}),
+    )
+    .await;
+    command(&app, 3, 11, "@HomeBot Why?").await;
+    assert!(work_once().await?);
+    command(&app, 4, 11, "@HomeBot train tickets").await;
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert!(text.contains("expired") && !text.contains("€70"), "{text}");
+    model.assert_prompted_times(2);
+    assert_eq!(board(&app, 2).await["expenses"].as_array().unwrap().len(), 1);
     Ok(())
 }
