@@ -17,6 +17,7 @@ fn demo(url: &str) -> Application {
             ("DATABASE_URL", url),
             ("HUISIE_FICTIONAL_DATABASE_URL", url),
             ("HUISIE_PLAYGROUND", "true"),
+            ("DEEPGRAM_API_KEY", "fixture"),
             ("HUISIE_NAME_A", "Jules"),
             ("HUISIE_NAME_B", "Ari"),
         ])
@@ -226,6 +227,8 @@ async fn chat_reprices_a_trip_and_checks_a_public_calendar(_app: Application) ->
         assert_eq!(tomorrow["text"],day["text"]);
         let other=send(&app,&guest,json!({"text":"Are we free on Saturday?"})).await;
         assert!(other["text"].as_str().unwrap().contains("Saturday 2 Jan looks clear"));
+        let next_week=send(&app,&guest,json!({"text":"What about next week?"})).await;
+        assert!(next_week["text"].as_str().unwrap().contains("4 Jan"),"{next_week}");
         let next=send(&app,&guest,json!({"text":"What if the trip costs €1,500 instead?"})).await;
         let text=next["text"].as_str().unwrap();
         assert!(text.contains("Porto") && text.contains("€300 more") && text.contains("25 Jun → 25 Jul"),"{text}");
@@ -238,4 +241,178 @@ async fn chat_reprices_a_trip_and_checks_a_public_calendar(_app: Application) ->
         }
         Ok(())
     }).await
+}
+
+fn transcript(text: &str, unclear: &str) -> Value {
+    let words: Vec<_> = text
+        .split_whitespace()
+        .enumerate()
+        .map(|(i, word)| json!({"word":word,"start":i,"end":i+1,"confidence":if word==unclear {0.4} else {0.98}}))
+        .collect();
+    json!({"results":{"channels":[{"alternatives":[{"transcript":text,"words":words}]}]}})
+}
+
+#[laravel::test]
+async fn spoken_calendar_questions_get_an_agenda_and_natural_follow_ups(_app: Application) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir()?;
+    let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
+    app.command("migrate").await.assert_successful();
+    app.scope(async || -> Result<()> {
+        app.travel_to("2027-01-01T14:35:00Z".parse::<laravel::time::Timestamp>()?);
+        let test = "testing 1 2 3 just checking if the microphone works";
+        let question = "what is our calendar looking like for this week";
+        let calendar = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART;VALUE=DATE:20270101\n\
+                        SUMMARY:New Year's Day\nSTATUS:CONFIRMED\nEND:VEVENT\nEND:VCALENDAR";
+        let _http = client::fake()
+            .with("*/user_management/authorize*", client::failed_connection())
+            .with("https://calendar.google.com/calendar/ical/*", calendar)
+            .with(
+                "https://api.deepgram.com/v1/listen*",
+                client::sequence()
+                    .push(transcript(test, ""))
+                    .push(transcript(question, ""))
+                    .push(transcript("what about next week", ""))
+                    .push(transcript(question, "this")),
+            )
+            .prevent_stray_requests();
+        let _model = ConversationAgent::fake().prevent_stray_prompts();
+        let guest = open(&app).await;
+        let note = json!({"voice":STANDARD.encode([0_u8;3200])});
+        let heard = send(&app, &guest, note.clone()).await;
+        assert_eq!(heard["question"], test);
+        assert!(heard["text"].as_str().unwrap().contains("voice note"), "{heard}");
+        assert_eq!(heard["buttons"], json!([]));
+        let week = send(&app, &guest, note.clone()).await;
+        let text = week["text"].as_str().unwrap();
+        assert!(
+            text.contains("Family dinner")
+                && text.contains("19:00–21:00")
+                && text.contains("Sunday brunch")
+                && text.contains("Saturday")
+                && text.contains("New Year's Day"),
+            "{text}"
+        );
+        assert!(!text.contains("8 Jan") && !text.contains("clash"), "{text}");
+        assert!(!week["buttons"].to_string().contains("trip") && !week["buttons"].to_string().contains("menu"));
+        for query in [
+            "What's on this week?",
+            "Hoe ziet onze agenda er deze week uit?",
+            "Wat is op ons kalender hierdie week?",
+        ] {
+            let again = send(&app, &guest, json!({"text":query})).await;
+            assert_eq!(again["text"], week["text"], "{query}");
+        }
+        let next = send(&app, &guest, note.clone()).await;
+        let text = next["text"].as_str().unwrap();
+        assert!(
+            text.contains("4 Jan") && text.contains("10 Jan") && !text.contains("Family dinner"),
+            "{text}"
+        );
+        let weekend = send(
+            &app,
+            &guest,
+            json!({"text":"Can you tell me what our plans are for the weekend?"}),
+        )
+        .await;
+        assert!(
+            weekend["text"].as_str().unwrap().contains("Sunday brunch")
+                && !weekend["text"].as_str().unwrap().contains("Family dinner"),
+            "{weekend}"
+        );
+        let unclear = send(&app, &guest, note).await;
+        assert!(
+            unclear["text"].as_str().unwrap().contains('?')
+                && !unclear["text"].as_str().unwrap().contains("Family dinner"),
+            "{unclear}"
+        );
+        let confirmed = send(&app, &guest, json!({"button":"h:week","reply_to":unclear["id"]})).await;
+        assert_eq!(confirmed["text"], week["text"]);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn only_requested_help_shows_the_menu_and_quiet_turns_get_a_short_reply(_app: Application) -> Result<()> {
+    use app::household::intake::conversation::Topic;
+    let dir = tempfile::tempdir()?;
+    let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
+    app.command("migrate").await.assert_successful();
+    app.scope(async || -> Result<()> {
+        let _http = client::fake()
+            .with("*/user_management/authorize*", client::failed_connection())
+            .prevent_stray_requests();
+        let guest = open(&app).await;
+        let _model = ConversationAgent::fake()
+            .reply(Participation {
+                moment: Moment::Quiet,
+                source: 0,
+                request: None,
+            })
+            .reply(Participation {
+                moment: Moment::Answer,
+                source: 0,
+                request: Some(Help::Chat {
+                    topic: Topic::CalendarChange,
+                }),
+            })
+            .reply(Participation {
+                moment: Moment::Answer,
+                source: 0,
+                request: Some(Help::SpendingRoom {}),
+            })
+            .prevent_stray_prompts();
+        for query in ["Hi Huisie!", "Thank you!", "hmm"] {
+            let turn = send(&app, &guest, json!({"text":query})).await;
+            assert_eq!(turn["buttons"], json!([]));
+            assert!(turn["text"].as_str().unwrap().len() < 100);
+        }
+        let edit = send(&app, &guest, json!({"text":"Add dinner to our calendar this week"})).await;
+        assert!(edit["text"].as_str().unwrap().contains("can’t change it"), "{edit}");
+        let finance = send(
+            &app,
+            &guest,
+            json!({"text":"How much money do we have free this week?"}),
+        )
+        .await;
+        assert!(finance["text"].as_str().unwrap().contains("€140"), "{finance}");
+        let help = send(&app, &guest, json!({"text":"/help"})).await;
+        assert!(help["buttons"].to_string().contains("h:check"));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_sunday_agenda_excludes_finished_plans_and_handles_unavailable_holidays(_app: Application) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = demo(&format!("sqlite://{}/template.sqlite?mode=rwc", dir.path().display()));
+    app.command("migrate").await.assert_successful();
+    app.scope(async || -> Result<()> {
+        app.travel_to("2027-01-03T12:05:00Z".parse::<laravel::time::Timestamp>()?);
+        let _http = client::fake()
+            .with("*/user_management/authorize*", client::failed_connection())
+            .with(
+                "https://calendar.google.com/calendar/ical/*",
+                client::failed_connection(),
+            )
+            .prevent_stray_requests();
+        let guest = open(&app).await;
+        let _model = ConversationAgent::fake().prevent_stray_prompts();
+        let today = send(&app, &guest, json!({"text":"What's on this weekend?"})).await;
+        let text = today["text"].as_str().unwrap();
+        assert!(
+            text.contains("Nothing else") && text.contains("holidays unavailable") && !text.contains("brunch"),
+            "{text}"
+        );
+        let next = send(&app, &guest, json!({"text":"Next week?"})).await;
+        let text = next["text"].as_str().unwrap();
+        assert!(
+            text.contains("8 Jan") && text.contains("Family dinner") && !text.contains("brunch"),
+            "{text}"
+        );
+        Ok(())
+    })
+    .await
 }

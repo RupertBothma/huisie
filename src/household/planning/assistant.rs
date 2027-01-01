@@ -25,6 +25,7 @@ pub(crate) struct Answer {
     pub buttons: Vec<Vec<Value>>,
     pub context: Option<String>,
     pub ask: bool,
+    pub calendar: bool,
 }
 
 fn plain(text: impl Into<String>) -> Answer {
@@ -34,6 +35,7 @@ fn plain(text: impl Into<String>) -> Answer {
         buttons: vec![],
         context: None,
         ask: false,
+        calendar: false,
     }
 }
 
@@ -46,6 +48,11 @@ fn link(label: &str, target: &str) -> Value {
 }
 
 impl Answer {
+    fn calendar(mut self) -> Self {
+        self.calendar = true;
+        self
+    }
+
     fn row(mut self, row: Vec<Value>) -> Self {
         if !row.is_empty() {
             self.buttons.push(row);
@@ -149,16 +156,21 @@ pub(in crate::household) fn retry() -> Answer {
 async fn next() -> Result<Answer> {
     let message = calendar::next_message().await?;
     Ok(plain(message["text"].as_str().ok_or_else(unavailable)?)
-        .row(vec![button("Plan a trip", "trip"), button("Menu", "menu")]))
+        .calendar()
+        .row(vec![button("This week", "week"), button("Next week", "next_week")]))
 }
 
-async fn dates(scope: &Scope, first: &str, last: &str) -> String {
-    if !valid_date(first) || !valid_date(last) || last < first {
-        return "Give the first and last dates as YYYY-MM-DD.".into();
+async fn agenda(scope: &Scope, first: &str, last: &str) -> Answer {
+    let (Ok(first), Ok(last)) = (day(first), day(last)) else {
+        return which_dates();
+    };
+    if last < first {
+        return which_dates();
     }
-    calendar::travel_dates(scope, first, last)
-        .await
-        .unwrap_or_else(|_| "Dates unknown. Check the calendar separately.".into())
+    match calendar::agenda(scope, first, last).await {
+        Ok(text) => plain(text).calendar(),
+        Err(_) => plain("I couldn’t reach the family calendar. Please check again before making plans."),
+    }
 }
 
 fn buy(amount: i64, name: String) -> Inquiry {
@@ -423,6 +435,10 @@ async fn callback(scope: Scope, id: i64, message: i64, data: &str, old: Option<D
         "menu" => return Ok(menu()),
         "check" | "idea" | "trip" => return prompt(action),
         "calendar" => return next().await,
+        "week" | "next_week" => {
+            let (start, end) = calendar::week(amsterdam_now()?.date(), action == "next_week")?;
+            return Ok(agenda(&scope, &start.to_string(), &end.to_string()).await);
+        }
         "decide" => return decisions(&scope).await,
         "goals" | "finances" => return overview(&scope, &ledger::read(&scope).await?, action == "finances").await,
         _ => (),
@@ -580,12 +596,11 @@ pub(crate) async fn answer(
                 }
                 "/dates" => {
                     let days: Vec<_> = args.split_whitespace().collect();
-                    return Ok(plain(match days.as_slice() {
-                        [day] => dates(&scope, day, day).await,
-                        [first, last] => dates(&scope, first, last).await,
-                        _ => "Use /dates followed by one or two YYYY-MM-DD dates.".into(),
-                    })
-                    .row(vec![button("Plan a trip", "trip"), button("Menu", "menu")]));
+                    return Ok(match days.as_slice() {
+                        [day] => agenda(&scope, day, day).await,
+                        [first, last] => agenda(&scope, first, last).await,
+                        _ => plain("Use /dates followed by one or two YYYY-MM-DD dates."),
+                    });
                 }
                 "/afford" => {
                     let Some(v) = intake::parse_euros(args).filter(|v| price(*v)) else {
@@ -682,6 +697,8 @@ pub(crate) async fn web(scope: Scope, id: i64, evidence: intake::Evidence, previ
             return Box::pin(answer(scope, id, input, previous, None)).await;
         }
     }
+    let voice = evidence.1.is_some();
+    let photo = evidence.2.is_some();
     let reply = Box::pin(conversation(
         scope,
         id,
@@ -690,7 +707,15 @@ pub(crate) async fn web(scope: Scope, id: i64, evidence: intake::Evidence, previ
         false,
     ))
     .await?;
-    Ok(reply.unwrap_or_else(menu))
+    Ok(reply.unwrap_or_else(|| {
+        plain(if photo {
+            "I couldn’t pick out a single price. What total in euros should I check?"
+        } else if voice {
+            "I got your voice note, but I’m not sure what to check. Could you say the date, amount or goal you have in mind?"
+        } else {
+            "I’m not sure what you mean yet. What date, amount or goal should we look at?"
+        })
+    }))
 }
 
 async fn conversation(
@@ -701,6 +726,7 @@ async fn conversation(
     recent: bool,
 ) -> Result<Option<Answer>> {
     use intake::conversation::Help;
+    let voice = matches!(messages.as_slice(), [(_, (_, Some(_), _))]);
     let d = previous.as_deref().and_then(discussion).unwrap_or_default();
     let Some(reading) = intake::conversation::listen(messages, focus(&d), recent).await? else {
         return Ok(None);
@@ -708,8 +734,8 @@ async fn conversation(
     let response = match reading.request {
         Help::SpendingRoom {} => overview(&scope, &ledger::read(&scope).await?, true).await?,
         Help::NextEvent {} => next().await?,
-        Help::Dates { first, last, .. } => plain(dates(&scope, &first, last.as_ref().unwrap_or(&first)).await)
-            .row(vec![button("Plan a trip", "trip"), button("Menu", "menu")]),
+        Help::Dates { first, last, .. } => agenda(&scope, &first, last.as_ref().unwrap_or(&first)).await,
+        Help::Chat { topic } => chat_reply(topic, voice),
         Help::Idea { name } if name_ok(&name) => idea(name, None).await?,
         Help::Idea { .. } => return Ok(None),
         Help::Plan { question, checks } => {

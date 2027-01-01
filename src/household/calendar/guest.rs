@@ -94,12 +94,13 @@ pub(super) async fn check(windows: &[Window], start: Date, end: Date) -> Result<
     let mut list = vec![];
     let mut lines = vec![];
     for (at, event) in events()? {
-        if (windows[0].start..windows[0].end).contains(&at) {
+        let date = local(at)?;
+        if at + 7200 > windows[0].start && date.date() <= end {
             let title = event["summary"].as_str().ok_or_else(unavailable)?;
             lines.push(format!(
                 "{} · {title}, {}–{} (Amsterdam).",
-                local(at)?.strftime("%A %-d %b"),
-                local(at)?.strftime("%H:%M"),
+                date.strftime("%A %-d %b"),
+                date.strftime("%H:%M"),
                 local(at + 7200)?.strftime("%H:%M")
             ));
         }

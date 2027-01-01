@@ -2400,3 +2400,37 @@ async fn interleaved_menu_replies_keep_the_price_and_idea_with_their_own_questio
     assert!(board(&app, 1).await["reviews"].as_array().unwrap().is_empty());
     Ok(())
 }
+
+#[laravel::test(app=with_agent)]
+async fn group_voice_agenda_respects_the_spoken_week_and_hides_calendar_titles(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-05-04T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    let chat = household_chat().with(
+        "*/v1/listen?*",
+        words("What is our calendar looking like for this week", ""),
+    );
+    let _model = ConversationAgent::fake()
+        .reply(Participation {
+            moment: Moment::Answer,
+            source: 0,
+            request: Some(Help::Dates {
+                first: "2027-05-04".into(),
+                last: Some("2027-05-10".into()),
+                checks: Default::default(),
+            }),
+        })
+        .prevent_stray_prompts();
+    send(&app, 1, 11, json!({"voice":{"file_id":"voice"}}), Value::Null).await;
+    app.travel(8.seconds());
+    assert!(work_once().await?);
+    let reply = last_message(&chat);
+    let text = reply["text"].as_str().unwrap();
+    assert!(
+        text.contains("Sun 9 May") && !text.contains("10 May") && !text.contains("Monday"),
+        "{text}"
+    );
+    assert!(!reply.to_string().contains("do not share") && !text.contains("price"));
+    chat.assert_not_sent(|r| r.url().contains("calendar/v3") && (r.method() != "GET" || r.url().contains("summary")));
+    Ok(())
+}

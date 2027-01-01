@@ -1,5 +1,30 @@
 use super::*;
 
+pub(super) fn which_dates() -> Answer {
+    plain("Which dates should I check? You can say a day or a week.")
+        .calendar()
+        .row(vec![button("This week", "week"), button("Next week", "next_week")])
+}
+
+pub(super) fn chat_reply(topic: intake::conversation::Topic, voice: bool) -> Answer {
+    use intake::conversation::Topic;
+    match topic {
+        Topic::Test if voice => {
+            plain("Loud and clear! Your voice note came through. Try asking “What’s on this week?”")
+        }
+        Topic::Test => plain("I’m here! Your message came through."),
+        Topic::Greeting => plain("Hi! What’s on your mind?"),
+        Topic::Thanks => plain("You’re welcome!"),
+        Topic::WhichDates => which_dates(),
+        Topic::CalendarChange => {
+            plain("I can check the calendar here, but I can’t change it. Which day should I check?")
+        }
+        Topic::Help => plain(
+            "You can ask me things like “What’s on this weekend?” or “Can we spend €80 on dinner?” I can also show how a new goal affects the others.",
+        ),
+    }
+}
+
 pub(super) fn menu() -> Answer {
     let config = laravel::config();
     let username = config

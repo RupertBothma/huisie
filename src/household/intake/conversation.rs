@@ -41,12 +41,89 @@ pub enum Help {
     Idea {
         name: String,
     },
+    Chat {
+        topic: Topic,
+    },
+}
+
+#[derive(Schema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Topic {
+    Greeting,
+    Test,
+    Thanks,
+    WhichDates,
+    CalendarChange,
+    Help,
 }
 
 pub(in crate::household) struct Reading {
     pub request: Help,
     pub continuing: bool,
     pub photo: bool,
+}
+
+fn relative_dates(text: &str, speech: Option<&[Word]>, today: Date) -> Option<Help> {
+    let (span, first, last) = evidence::calendar_period(text, today)?;
+    if speech.is_some_and(|words| !clear_span(text, words, &span, Field::Date)) {
+        return Some(Help::Chat {
+            topic: Topic::WhichDates,
+        });
+    }
+    Some(Help::Dates {
+        first: first.to_string(),
+        last: (last != first).then(|| last.to_string()),
+        checks: Checks::default(),
+    })
+}
+
+fn normalized(text: &str) -> String {
+    text.trim()
+        .trim_end_matches(['?', '.', '!'])
+        .to_lowercase()
+        .replace('’', "'")
+}
+
+pub(crate) fn date_follow_up(text: &str, today: Date) -> bool {
+    let question = normalized(text);
+    let period = ["what about ", "how about ", "and ", "en "]
+        .iter()
+        .find_map(|prefix| question.strip_prefix(prefix))
+        .unwrap_or(&question);
+    evidence::calendar_period(period, today).is_some_and(|(span, ..)| span == period)
+}
+
+fn direct(text: &str, speech: Option<&[Word]>, today: Date, follow_up: bool) -> Option<Help> {
+    let question = normalized(text);
+    let words: Vec<_> = question.split_whitespace().collect();
+    let has = |terms: &str| terms.split_whitespace().any(|term| words.contains(&term));
+    // Let the agent interpret mixed requests, edits and travel quotes.
+    if question.contains(['€', '$', '£'])
+        || has(
+            "afford cost buy spend budget money euro euros trip save book add cancel move create remove reschedule delete",
+        )
+    {
+        return None;
+    }
+    let calendar = has("calendar calender agenda kalender plans planned busy free available vrij bezet besig vry")
+        || question.contains("our schedule")
+        || ["what's on ", "what do we have on ", "what is on ", "what's happening "]
+            .iter()
+            .any(|start| question.starts_with(start));
+    if (calendar || !follow_up && date_follow_up(text, today))
+        && let Some(request) = relative_dates(text, speech, today)
+    {
+        return Some(request);
+    }
+    let topic = match words.as_slice() {
+        ["hello" | "hey" | "hi" | "hallo", "huisie"] | ["hey" | "hello" | "hi" | "hallo"] => Topic::Greeting,
+        ["test" | "testing"] | ["can", "you", "hear", "me"] | ["mic" | "microphone", "test"] => Topic::Test,
+        ["testing" | "test", "1" | "one" | "123", ..] if !calendar => Topic::Test,
+        ["thanks" | "dankie" | "bedankt"] | ["thank", "you"] => Topic::Thanks,
+        ["help" | "menu"] => Topic::Help,
+        _ => return None,
+    };
+    Some(Help::Chat { topic })
 }
 
 pub(in crate::household) async fn listen(
@@ -56,16 +133,13 @@ pub(in crate::household) async fn listen(
 ) -> Result<Option<Reading>> {
     use chat::Ask;
     let today = amsterdam_now()?.date();
-    if let [(_, (text, words, None))] = messages.as_slice()
-        && super::super::playground::enabled()
-        && let Some(date) = evidence::availability(text, words.as_deref(), today)
+    let web = super::super::playground::enabled();
+    if web
+        && let [(_, (text, words, None))] = messages.as_slice()
+        && let Some(request) = direct(text, words.as_deref(), today, !focus.is_empty())
     {
         return Ok(Some(Reading {
-            request: Help::Dates {
-                first: date.to_string(),
-                last: None,
-                checks: Checks::default(),
-            },
+            request,
             continuing: false,
             photo: false,
         }));
@@ -82,27 +156,36 @@ pub(in crate::household) async fn listen(
             "text":text,"photo":photo,"voice":words.is_some()}));
         evidence.push((text, words, photo));
     }
+    let channel = if web {
+        "In this direct chat, set moment=answer for greetings, mic or system tests, thanks and explicit help requests. \
+         Use chat with the matching topic. For unclear calendar dates use answer with topic which_dates. For requests to edit \
+         the read-only calendar use answer with topic calendar_change. \
+         Prioritise a real question over a greeting or mic check in the same message."
+    } else {
+        "Never use chat in the Telegram group. Stay quiet for social messages, thanks and commands to book or change something."
+    };
     let prompt = format!(
         "Today is {weekday} {today} in Europe/Amsterdam. Read English, Afrikaans and Dutch. Each exchange is a single shared \
          planning conversation. Judge the latest turn in context, resolve 'this' and take corrections into account. \
          Choose exactly one moment:\n\
-         - quiet with request=null for casual remarks, preferences, venting, a resolved or abandoned issue, a request to \
-         wait, agreement, thanks, commands to book or change something, or completed purchases. Never revive an older \
+         - quiet with request=null for preferences, venting, a resolved or abandoned issue, a request to \
+         wait, agreement or completed purchases. Never revive an older \
          topic.\n\
          - answer an unresolved household question even if it's indirect, lacks a ? or is asked of the other partner. \
          For 'Could we fit this in this month at €180?' and 'What if we buy this?' always use plan.ask=afford (travel: \
          holiday). 'Can we go to [place]?' is always plan.ask=holiday with that destination as name even without a price. \
          A price supplied after a question is part of that question. 'How much is left to spend?' with NO \
          price, questions about monthly income, bills or the household budget use spending_room. 'Are we free on Friday?' \
-         uses dates. For availability, answer with dates even after a trip quote. Use the nearest matching weekday \
-         including today, and Saturday through Sunday for a weekend. Use \
-         next_event for what is next on our calendar and plan.ask=summary for our goals.\n\
+         uses dates. Use dates for what is on, what plans we have and availability, even after a trip quote. \
+         This week is today through Sunday, next week is Monday through Sunday, the weekend is Saturday and Sunday. \
+         Use the nearest matching weekday including today. Quote a period such as 'this week' as one date span. \
+         Use next_event only for the next single event. Use plan.ask=summary for our goals.\n\
          - continue with plan.ask=follow_up for changed terms or a missing detail of the last preview, even when the \
          other partner asks or a minute has passed. A price correction ('Actually €950 instead') is a change. \
          Extract only changes. With no previous preview, combine the messages into one complete answer using the corrected price.\n\
          - suggest before a concrete commitment like 'I'll order the €420 bike tonight' when checking now could prevent \
          a surprise, OR when a specific goal is proposed for the board (idea).\n\
-         Recently replied: {recent}. If true, do not suggest. Last preview (only relevant to continue): {focus}.\n\
+         {channel}\nRecently replied: {recent}. If true, do not suggest. Last preview (only relevant to continue): {focus}.\n\
          Do not calculate totals. From '€65 for two' use evidence '€65' and 6500 cents. For '€65 each' mark amount \
          uncertain. {PLANNING} For travel, name the destination alone ('Porto' for 'a week in Porto'). \
          In plan evidence use amount or date only. Return an empty evidence array when neither is stated. \
@@ -165,12 +248,17 @@ pub(in crate::household) async fn listen(
         _ if *photo => return Ok(None),
         Help::Idea { .. } => request,
         _ if moment != Moment::Answer => return Ok(None),
+        Help::Chat { .. } if !web => return Ok(None),
+        Help::NextEvent {} => relative_dates(text, words.as_deref(), today).unwrap_or(request),
         Help::Dates {
             ref first,
             ref last,
             ref checks,
         } => {
-            if !checks.uncertain.is_empty()
+            let unclear = !checks.uncertain.is_empty();
+            if !unclear && let Some(dates) = relative_dates(text, words.as_deref(), today) {
+                dates
+            } else if unclear
                 || !valid_date(first)
                 || last.as_ref().is_some_and(|end| !valid_date(end) || end < first)
                 || words.as_deref().is_some_and(|speech| {
@@ -183,11 +271,17 @@ pub(in crate::household) async fn listen(
                     })
                 })
             {
-                return Ok(None);
+                if !web {
+                    return Ok(None);
+                }
+                Help::Chat {
+                    topic: Topic::WhichDates,
+                }
+            } else {
+                request
             }
-            request
         }
-        Help::NextEvent {} | Help::SpendingRoom {} => request,
+        Help::Chat { .. } | Help::SpendingRoom {} => request,
     };
     Ok(Some(Reading {
         request,

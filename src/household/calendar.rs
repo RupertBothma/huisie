@@ -14,7 +14,7 @@ pub(crate) use google::check_access;
 use google::{Google, Lookup, Write};
 use laravel::{
     Result, db,
-    time::{Timestamp, ZonedDateTime},
+    time::{Timestamp, ToSpan, ZonedDateTime, civil::Date},
 };
 pub(super) use next::next_message;
 use preview::Stage;
@@ -126,6 +126,91 @@ pub(super) async fn travel_dates(scope: &Scope, from: &str, to: &str) -> Result<
     Ok(travel_check(scope, from, to).await?.text)
 }
 
+pub(super) fn week(today: Date, next: bool) -> Result<(Date, Date)> {
+    let sunday = today.checked_add((6 - today.weekday().to_monday_zero_offset()).days())?;
+    if next {
+        return Ok((sunday.tomorrow()?, sunday.checked_add(7.days())?));
+    }
+    Ok((today, sunday))
+}
+
+// An agenda describes the requested days. Only a trip comparison should look for alternative dates.
+pub(super) async fn agenda(scope: &Scope, first: Date, last: Date) -> Result<String> {
+    if last < first || !scope.is_current().await? {
+        return Err(unavailable());
+    }
+    if last > first.checked_add(90.days())? {
+        return Ok("That’s more than three months. Which week should I check first?".into());
+    }
+    let mut windows = vec![];
+    let mut day = first;
+    let now = domain_now();
+    let today = local(now)?.date();
+    while day <= last {
+        let midnight = day.at(0, 0, 0, 0).in_tz(ZONE)?;
+        windows.push(Window {
+            start: if day == today {
+                now
+            } else {
+                midnight.timestamp().as_second()
+            },
+            end: next_midnight(&midnight)?.as_second(),
+        });
+        day = day.tomorrow()?;
+    }
+    let guest = super::playground::enabled();
+    let (busy, mut detail) = if guest {
+        guest::check(&windows, first, last).await?
+    } else {
+        (Google::open().await?.travel(&windows).await?, String::new())
+    };
+    if !scope.is_current().await? {
+        return Err(unavailable());
+    }
+    let mut free = vec![];
+    for (window, conflict) in windows.iter().zip(busy) {
+        match conflict {
+            None => {
+                let date = local(window.start)?.date();
+                free.push(if date == today {
+                    "the rest of today".to_owned()
+                } else {
+                    date.strftime("%A").to_string()
+                });
+            }
+            Some(at) if !guest => detail.push_str(&format!(
+                "\nBusy on {} (Amsterdam).",
+                local(at)?.strftime("%a %-d %b from %H:%M")
+            )),
+            Some(_) => (),
+        }
+    }
+
+    let span = if first == last {
+        first.strftime("%A %-d %b").to_string()
+    } else {
+        format!("{} – {}", first.strftime("%a %-d %b"), last.strftime("%a %-d %b"))
+    };
+    let summary = match free.as_slice() {
+        [] => return Ok(detail.trim().to_owned()),
+        _ if free.len() == windows.len() && first == today && first == last => "Nothing else planned today.".into(),
+        _ if free.len() == windows.len() && first == today => {
+            format!("Nothing else planned through {}.", last.strftime("%A %-d %b"))
+        }
+        _ if free.len() == windows.len() => format!("{span} looks clear on the family calendar."),
+        _ if windows.len() > 7 => format!(
+            "{} days look open between {} and {}.",
+            free.len(),
+            first.strftime("%-d %b"),
+            last.strftime("%-d %b")
+        ),
+        [one] if one == "the rest of today" => "The rest of today is open.".into(),
+        [one] => format!("{one} is open."),
+        _ => format!("Open days · {}", free.join(", ")),
+    };
+    Ok(format!("{summary}\n\n{}", detail.trim()).trim_end().to_owned())
+}
+
 pub(super) struct TravelCheck {
     pub text: String,
     pub clash: Option<String>,
@@ -133,7 +218,6 @@ pub(super) struct TravelCheck {
 }
 
 pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<TravelCheck> {
-    use laravel::time::{ToSpan, civil::Date};
     let start = from.parse::<Date>()?;
     let end = to.parse::<Date>()?;
     if end < start || end > start.checked_add(90.days())? || !scope.is_current().await? {

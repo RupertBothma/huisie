@@ -112,7 +112,7 @@ pub async fn store(session: Session, Valid(input): Valid<Message>) -> Result<Jso
         (None, None, None) if !question.is_empty() => ("text", None, None),
         _ => laravel::abort!(422),
     };
-    let previous = if let Some(target) = input.reply_to {
+    let mut previous = if let Some(target) = input.reply_to {
         db::query!("SELECT context FROM guest_chat WHERE id={target} AND expires>{now}")
             .scalar::<Option<String>>()
             .await?
@@ -139,6 +139,20 @@ pub async fn store(session: Session, Valid(input): Valid<Message>) -> Result<Jso
         } else {
             None
         };
+        // A brief calendar detour must not replace the last price preview or extend its expiry.
+        if previous.is_some()
+            && input.reply_to.is_none()
+            && image.is_none()
+            && intake::conversation::date_follow_up(&question, crate::household::amsterdam_now()?.date())
+            && db::query!(
+                "SELECT json_extract(body,'$.calendar') FROM guest_chat WHERE expires>{now} ORDER BY id DESC LIMIT 1"
+            )
+            .scalar::<bool>()
+            .await?
+                == Some(true)
+        {
+            previous = None;
+        }
         Box::pin(assistant::web(scope, id, (question.clone(), words, image), previous))
             .await
             .ok()
@@ -148,7 +162,7 @@ pub async fn store(session: Session, Valid(input): Valid<Message>) -> Result<Jso
     let turn = json!({
         "id":id, "kind":kind, "question":question, "author":names.actor(scope.actor_id,[1,2]),
         "slot": if scope.actor_id==1 {"a"} else {"b"}, "at":now, "replyTo":input.reply_to,
-        "text":reply.text, "buttons":reply.buttons,
+        "text":reply.text, "buttons":reply.buttons, "calendar":reply.calendar,
         "chart":reply.chart.map(|png| STANDARD.encode(png))
     });
     let body = turn.to_string();

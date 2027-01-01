@@ -475,24 +475,59 @@ fn relative_day(name: &str, today: Date) -> Option<Date> {
     today.checked_add(days.days()).ok()
 }
 
-pub(super) fn availability(text: &str, speech: Option<&[Word]>, today: Date) -> Option<Date> {
-    let question = text.trim().trim_end_matches(['?', '.', '!']).to_lowercase();
-    let parts: Vec<_> = question.split_whitespace().collect();
-    let index = match parts.as_slice() {
-        ["are", "we", "free" | "available" | "busy", "on" | "this", _]
-        | ["zijn", "we", "vrij" | "bezet", "op", _]
-        | ["is", "ons", "vry" | "besig", "op", _] => 4,
-        ["are", "we", "free" | "available" | "busy", _] => 3,
-        ["zijn", "we", _, "vrij" | "bezet"] | ["is", "ons", _, "vry" | "besig"] => 2,
-        _ => return None,
-    };
-    let date = relative_day(parts[index], today)?;
-    if let Some(words) = speech
-        && !clear_span(text, words, text.split_whitespace().nth(index)?, Field::Date)
-    {
+pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, Date)> {
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    let mut found = None;
+    if text.contains(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    Some(date)
+    for (i, word) in tokens.iter().enumerate() {
+        let word = token(word).to_lowercase();
+        let before = i
+            .checked_sub(1)
+            .map(|p| token(tokens[p]).to_lowercase())
+            .unwrap_or_default();
+        let (start, end, size) = match word.as_str() {
+            "week" | "weekend" | "naweek" => {
+                let weekend = word != "week";
+                let next = match before.as_str() {
+                    "this" | "deze" | "dit" | "hierdie" | "coming" => false,
+                    "the" | "het" | "die" if weekend => false,
+                    "next" | "volgende" => true,
+                    _ => return None,
+                };
+                let (first, last) = super::calendar::week(today, next).ok()?;
+                let start = if weekend {
+                    first.max(last.yesterday().ok()?)
+                } else {
+                    first
+                };
+                (start, last, 2)
+            }
+            _ => {
+                let Some(mut day) = relative_day(&word, today) else {
+                    continue;
+                };
+                let next = matches!(before.as_str(), "next" | "volgende") && weekday(&word).is_some();
+                if next {
+                    day = super::calendar::week(today, true)
+                        .ok()?
+                        .0
+                        .checked_add(weekday(&word)?.days())
+                        .ok()?;
+                } else if matches!(before.as_str(), "last" | "vorige" | "after" | "before" | "na" | "voor") {
+                    return None;
+                }
+                (day, day, 1 + usize::from(next))
+            }
+        };
+        // Two independent dates need the agent to interpret the range or ask a question.
+        if found.is_some() {
+            return None;
+        }
+        found = Some((tokens[i + 1 - size..=i].join(" "), start, end));
+    }
+    found
 }
 
 pub(super) fn spoken_date(phrase: &str, value: &str, today: Date) -> bool {
