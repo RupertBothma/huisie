@@ -19,9 +19,10 @@ export async function api<T>(path: string, body?: object, method = body ? 'POST'
     if (path === '/chat') {
         if (response.status === 410) throw new Error('That preview expired. Ask a fresh question.');
         if (response.status === 422) throw new Error('Check the message or file and try again.');
-        if (response.status === 502)
-            throw new Error('I couldn’t hear that clearly. Try another voice note or type it.');
-        if (response.status === 503) throw new Error('I couldn’t check that just now. Try again in a moment.');
+        if (response.status === 502 && body && 'voice' in body)
+            throw new Error('I couldn’t transcribe that note. Tap Send to try again, or remove it to type.');
+        if (response.status === 502 || response.status === 503)
+            throw new Error('I couldn’t check that just now. Try again in a moment.');
         if (response.status === 429) throw new Error('Chat limit reached. Try again later or explore the board.');
     }
     if (response.status === 429) throw new Error('Too many requests. Wait a minute and try again.');

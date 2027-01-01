@@ -244,7 +244,16 @@ function Composer({
                     <span>
                         {'voice' in media ? 'Voice note · ' + media.seconds + 's · Ready to send' : 'Screenshot ready'}
                     </span>
-                    <button type="button" aria-label="Remove attachment" onClick={() => setMedia(undefined)}>
+                    <button
+                        type="button"
+                        aria-label="Remove attachment"
+                        disabled={busy}
+                        onClick={() => {
+                            setMedia(undefined);
+                            error('');
+                            entry.current?.focus();
+                        }}
+                    >
                         <Icon name="close" />
                     </button>
                 </div>
