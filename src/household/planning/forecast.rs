@@ -536,7 +536,7 @@ pub fn purchase(state: &Snapshot, amount: i64) -> Check<Purchase> {
     })
 }
 
-fn highest(mut lo: i64, mut hi: i64, mut feasible: impl FnMut(i64) -> bool) -> Option<i64> {
+pub(super) fn highest(mut lo: i64, mut hi: i64, mut feasible: impl FnMut(i64) -> bool) -> Option<i64> {
     let mut found = None;
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 from credentials import Stop, private_directory, require
-from sprite import INTAKE, connected, origin
+from sprite import connected, origin
 
 ROOT = Path("/home/sprite/huisie-playground/releases")
 RAM = Path("/dev/shm/huisie-playground")
@@ -34,7 +34,7 @@ def environment(release, temp, url, client=None):
                   DB_CONNECTION="sqlite", DATABASE_URL=db, SESSION_DRIVER="memory", SESSION_LIFETIME="30",
                   SESSION_SECURE_COOKIE="true", SESSION_ENCRYPT="true", SESSION_EXPIRE_ON_CLOSE="true",
                   CACHE_STORE="memory", QUEUE_CONNECTION="sync", LOG_CHANNEL="stderr", LOG_LEVEL="warn",
-                  OTEL_SDK_DISABLED="true", AI_PROVIDER="openai", OPENAI_MODEL=INTAKE,
+                  OTEL_SDK_DISABLED="true", AI_PROVIDER="openai", OPENAI_MODEL="gpt-6.1-terra",
                   OPENAI_API_KEY="sprites", OPENAI_BASE_URL=connected("openai") + "/v1",
                   DEEPGRAM_GATEWAY_BASE_URL=connected("deepgram"))
     if client:

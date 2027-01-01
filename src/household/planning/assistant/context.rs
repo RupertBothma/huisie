@@ -45,14 +45,20 @@ impl Aside {
 impl Discussion {
     // Deliberately project only what this turn can refer to. Never serialize the discussion into a prompt.
     pub(super) fn focus(&self, line: &intake::prices::Line) -> String {
+        if self.explore.is_some() {
+            return "Two activity ideas are open. Use explore to refine them. Never treat a preference or a selection as agreement to save.".into();
+        }
+        if self.limits.is_some() {
+            return "A spending check is open. Keep its limits and preview price through corrections. For a new price or limit use terms. For an unrelated question answer it independently.".into();
+        }
         let mut instruction = guidance(self, costs::adding(line)).to_owned();
         let mut preview = json!({});
         if let Some(basket) = &self.basket {
-            preview = basket.focus(line);
+            preview = basket.focus(line, &mut instruction);
         } else if line.prices.len() > 1
             && let Some(basket) = Basket::from_discussion(self)
         {
-            preview = basket.focus(line);
+            preview = basket.focus(line, &mut instruction);
         } else if let Some(rule) = self.current.as_ref().and_then(trip) {
             let dates = |r: &Rule| json!({"start":r.travel_start,"end":r.travel_end});
             preview["trip"] = dates(rule);

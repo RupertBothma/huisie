@@ -230,6 +230,11 @@ impl Google {
     }
 
     pub async fn availability(&self, window: Window, exclude: Option<&EventRef>) -> Result<Availability> {
+        let busy = self.busy(window, exclude).await?;
+        Self::first_gap(window, super::next_midnight(&local(window.start)?)?, busy)
+    }
+
+    pub(super) async fn busy(&self, window: Window, exclude: Option<&EventRef>) -> Result<Vec<(i64, i64)>> {
         let start = local(window.start)?;
         let limit = super::next_midnight(&start)?;
         if window.end <= window.start || window.end > limit.as_second() {
@@ -250,16 +255,14 @@ impl Google {
                 None,
             )
             .await?;
-        Self::first_gap(window, limit, zone.as_deref(), events, exclude)
+        Self::intervals(zone.as_deref(), events, exclude)
     }
 
-    pub(super) fn first_gap(
-        window: Window,
-        limit: Timestamp,
+    pub(super) fn intervals(
         zone: Option<&str>,
         events: Vec<Value>,
         exclude: Option<&EventRef>,
-    ) -> Result<Availability> {
+    ) -> Result<Vec<(i64, i64)>> {
         let mut intervals = Vec::new();
         for event in events {
             if let Some(previous) = exclude
@@ -281,6 +284,10 @@ impl Google {
             intervals.push((from, to));
         }
         intervals.sort_unstable();
+        Ok(intervals)
+    }
+
+    pub(super) fn first_gap(window: Window, limit: Timestamp, intervals: Vec<(i64, i64)>) -> Result<Availability> {
         let mut candidate = window.start;
         let duration = window.end - window.start;
         for (from, to) in intervals {

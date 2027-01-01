@@ -16,7 +16,17 @@ We can try a new priority on the [shared Kanban board](https://rupertbothma.gith
 
 Try **“Are we free on Friday?”** as a voice note, or type a question of your own. The web chat runs the household agent with fictional finances and events. You can play both partners. No Telegram account needed.
 
-**New in [1.2 · The whole plan](docs/production.md#check-the-whole-plan)**
+**New in [1.3 · What works for both of us?](docs/production.md#plan-within-your-limits)**
+
+> **Pip** · A 95-minute lunch on Sunday between noon and 3 pm is €82, payable today.
+>
+> **Mo** · It’s 20 minutes each way and our lunch limit is €70. Does that work?
+
+With brunch ending at 13:00, you’d get back at **15:15** and go **€12 over**. Huisie works out what you can change. You have **80 minutes** for lunch and **€70** to spend.
+
+Try **“They have a €68 menu that takes an hour.”** In this fictional example, you’d be back at **14:40** with **€72** left this month. Either partner can change one detail, compare options or ask what you left open. A conversation alone never approves a plan.
+
+**[Check the whole plan](docs/production.md#check-the-whole-plan)**
 
 > **Pip** · Can we afford €55 for the cinema?
 >

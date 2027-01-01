@@ -9,6 +9,14 @@ pub(crate) struct Price {
     pub after: String,
 }
 
+// Only read-only calculations can use independent parts of a partially heard note.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Partial {
+    Money,
+    Calendar,
+    RoundTrip,
+}
+
 #[derive(Debug)]
 pub(crate) struct Line {
     pub actor: i64,
@@ -17,6 +25,7 @@ pub(crate) struct Line {
     pub uncertain: bool,
     pub unpriced_number: bool,
     pub clear: bool,
+    pub partial: Option<Partial>,
     pub two: bool,
 }
 
@@ -55,7 +64,36 @@ impl Line {
         let mut i = 0;
         while i < words.len() {
             let w = token(i);
-            let n = if currency(w) || (currency(token(i + 1)) && parse_euros(w).is_some()) {
+            // In a bounded quote, keep both halves of "eighty two euros" as a single piece of evidence.
+            let compound = if currency(token(i + 2))
+                && !w.contains(|c: char| c.is_ascii_digit())
+                && !token(i + 1).contains(|c: char| c.is_ascii_digit())
+                && [
+                    "budget",
+                    "limit",
+                    "maximum",
+                    "at most",
+                    "below",
+                    "less than",
+                    "under ",
+                    "cap ",
+                    "between",
+                    "no more than",
+                ]
+                .iter()
+                .any(|key| text.contains(key))
+                && let (Some(tens), Some(ones)) = (evidence::cardinal(w), evidence::cardinal(token(i + 1)))
+                && (20..=90).contains(&tens)
+                && tens % 10 == 0
+                && (1..=9).contains(&ones)
+            {
+                Some((tens + ones) * 100)
+            } else {
+                None
+            };
+            let n = if compound.is_some() {
+                3
+            } else if currency(w) || (currency(token(i + 1)) && parse_euros(w).is_some()) {
                 2
             } else if w.contains('€') || w.ends_with("eur") && w.starts_with(|c: char| c.is_ascii_digit()) {
                 1
@@ -66,7 +104,7 @@ impl Line {
             };
             let span = words[i..(i + n).min(words.len())].join(" ");
             let span = span.trim_matches(['?', '!', '.', ',', ':', ';', '(', ')']);
-            let amount = parse_euros(span);
+            let amount = compound.or_else(|| parse_euros(span));
             // A leading € already bounds the number on the left ("until four? €80").
             let first = if w.starts_with('€') || currency(w) { i } else { 0 };
             if amount.is_none()
@@ -108,6 +146,33 @@ impl Line {
                 }
             })
             .collect();
+        let partial = audio.as_ref().filter(|_| !clear && photo.is_none()).and_then(|speech| {
+            if !spans.is_empty()
+                && evidence::reliable(speech, &words, |i| {
+                    spans.iter().any(|(start, end, ..)| (*start..*end).contains(&i))
+                        || matches!(token(i + 1), "limit" | "cap")
+                            && matches!(token(i), "lunch" | "launch" | "meal" | "dinner")
+                })
+            {
+                Some(Partial::Calendar)
+            } else if !uncertain
+                && !spans.is_empty()
+                && evidence::reliable(speech, &words, |i| {
+                    i == 0 && matches!(token(i), "we" | "wij" | "ons")
+                        || token(i) == "plus" && spans.len() == 2 && text.contains("only if")
+                })
+            {
+                Some(Partial::Money)
+            } else if spans.is_empty()
+                && text.contains("to get there")
+                && text.contains("both inside")
+                && evidence::reliable(speech, &words, |i| token(i) == "back")
+            {
+                Some(Partial::RoundTrip)
+            } else {
+                None
+            }
+        });
         let two = super::quote::party_of_two(original, audio.as_deref());
         Self {
             actor,
@@ -116,6 +181,7 @@ impl Line {
             uncertain,
             unpriced_number,
             clear,
+            partial,
             two,
         }
     }

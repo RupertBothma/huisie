@@ -128,7 +128,12 @@ pub(super) fn spending_limit(l: &ledger::Ledger, limit: i64, lang: Language) -> 
     advice
 }
 
-pub(super) async fn lookup(scope: &Scope, topic: Lookup, bill: Option<&str>, lang: Language) -> Result<Answer> {
+pub(super) async fn lookup(
+    scope: &Scope,
+    topic: Lookup,
+    bill: Option<(&str, BillDetail)>,
+    lang: Language,
+) -> Result<Answer> {
     if topic == Lookup::NextEvent {
         return Ok(next(lang).await);
     }
@@ -199,7 +204,7 @@ pub(super) async fn lookup(scope: &Scope, topic: Lookup, bill: Option<&str>, lan
             let Some(profile) = &state.profile else {
                 return Ok(missing());
             };
-            if let Some(name) = bill {
+            if let Some((name, detail)) = bill {
                 let term = name.trim().to_lowercase();
                 let mut matches = profile.bills.iter().filter(|b| {
                     let title = b.name.to_lowercase();
@@ -227,11 +232,29 @@ pub(super) async fn lookup(scope: &Scope, topic: Lookup, bill: Option<&str>, lan
                 let name = &bill.name;
                 let amount = lang.amount(bill.amount);
                 let due = lang.date(day(&bill.date).map_err(|_| unavailable())?, "%A %-d %b");
-                let mut reply = plain(say!(lang,
-                    "{name} · {amount} due {due}. The forecast includes that payment once. I can’t tell whether it’s been paid.",
-                    "{name} · {amount} te betalen op {due}. Dit bedrag staat één keer in de prognose. Ik kan niet zien of het al betaald is.",
-                    "{name} · {amount} betaalbaar op {due}. Die voorspelling sluit dié betaling een keer in. Ek kan nie sien of dit betaal is nie."
-                )).row(vec![money()]);
+                let text = match detail {
+                    BillDetail::Summary => say!(
+                        lang,
+                        "{name} · {amount} due {due}.",
+                        "{name} · {amount} te betalen op {due}.",
+                        "{name} · {amount} betaalbaar op {due}."
+                    ),
+                    BillDetail::Amount => format!("{name} · {amount}."),
+                    BillDetail::Due => format!("{name} · {due}."),
+                    BillDetail::Forecast => say!(
+                        lang,
+                        "Yes, the forecast counts the {amount} once.",
+                        "Ja, de prognose telt de {amount} één keer mee.",
+                        "Ja, die voorspelling tel die {amount} een keer."
+                    ),
+                    BillDetail::Payment => say!(
+                        lang,
+                        "I can’t tell whether it’s been paid. The forecast counts the {amount} once.",
+                        "Ik kan niet zien of het al betaald is. De prognose telt de {amount} één keer mee.",
+                        "Ek kan nie sien of dit betaal is nie. Die voorspelling tel die {amount} een keer."
+                    ),
+                };
+                let mut reply = plain(text).row(vec![money()]);
                 reply.aside = Some(Aside::Bill(name.clone()));
                 return Ok(reply);
             }
@@ -673,15 +696,33 @@ pub(super) fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, vie
         };
         lines.push(format!("A · {name} · {price} · {verdict}"));
     }
+    let cap = d.basket.as_ref().and_then(Basket::ceiling);
     if let Some(max) = p.maximum {
+        let max = cap.map_or(max, |v| v.min(max));
         let limit = lang.amount(max);
-        if p.fits == Some(true) {
-            lines.push(say!(
-                lang,
-                "{label} fits. You’d have {left} left this month.",
-                "{label} past. Jullie houden deze maand {left} over.",
-                "{label} pas. Julle sal dié maand {left} oorhê."
-            ));
+        if p.fits == Some(true) && amount <= max {
+            lines.push(
+                if view != "why"
+                    && cap.is_none()
+                    && amount < max
+                    && d.basket.as_ref().is_some_and(Basket::has_comparison)
+                {
+                    let gap = lang.amount(max - amount);
+                    say!(
+                        lang,
+                        "{label} fits, {gap} under today’s limit. You’d have {left} left this month.",
+                        "{label} past, {gap} onder de grens voor vandaag. Deze maand blijft {left} over.",
+                        "{label} pas, {gap} onder vandag se perk. Dié maand bly {left} oor."
+                    )
+                } else {
+                    say!(
+                        lang,
+                        "{label} fits. You’d have {left} left this month.",
+                        "{label} past. Jullie houden deze maand {left} over.",
+                        "{label} pas. Julle sal dié maand {left} oorhê."
+                    )
+                },
+            );
             if p.at_risk {
                 lines.push(
                     lang.pick(
@@ -712,7 +753,14 @@ pub(super) fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, vie
                     )
                 });
             }
-            if let Some(room) = p.headroom.filter(|v| *v < 0 && p.left.is_none_or(|left| *v <= left)) {
+            if p.fits == Some(true) {
+                lines.push(say!(
+                    lang,
+                    "{label} would leave {left} this month.",
+                    "Na {label} blijft deze maand {left} over.",
+                    "Ná {label} bly {left} dié maand oor."
+                ));
+            } else if let Some(room) = p.headroom.filter(|v| *v < 0 && p.left.is_none_or(|left| *v <= left)) {
                 let gap = lang.amount(-room);
                 lines.push(say!(
                     lang,
@@ -785,8 +833,30 @@ pub(super) fn purchase(l: &ledger::Ledger, id: i64, name: &str, amount: i64, vie
     let why = button(lang.pick("Show why", "Waarom?", "Hoekom?"), "why");
     // A combined check must never open a draft for one purchase.
     if let Some(basket) = &d.basket {
+        if let Some(value) = cap {
+            let limit = lang.amount(value);
+            let gap = lang.amount((amount - value).abs());
+            if amount > value {
+                lines.insert(
+                    0,
+                    say!(
+                        lang,
+                        "{gap} over your {limit} limit.",
+                        "{gap} boven jullie grens van {limit}.",
+                        "{gap} bo julle perk van {limit}."
+                    ),
+                );
+            } else {
+                lines.push(say!(
+                    lang,
+                    "Within your {limit} limit.",
+                    "Binnen jullie grens van {limit}.",
+                    "Binne julle perk van {limit}."
+                ));
+            }
+        }
         let mut reply = plain(lines.join(" ")).row(vec![why]);
-        reply.useful_warning = p.fits == Some(false) && p.maximum.is_some();
+        reply.useful_warning = p.fits == Some(false) && p.maximum.is_some() || cap.is_some_and(|v| amount > v);
         basket.explain(&mut reply, lang, view == "why");
         return reply;
     }

@@ -180,6 +180,12 @@ pub(super) async fn follow(scope: Scope, id: i64, mut d: Discussion, action: Fol
     }
     if let Some(pair) = d.basket.take() {
         let l = ledger::read(&scope).await?;
+        if d.revision != l.revision {
+            return Ok(plain(EXPIRED));
+        }
+        if pair.has_comparison() && matches!(action, Cheaper | Earlier | Latest | Compare) {
+            return pair.version_reply(action, &l, id, lang);
+        }
         if matches!(action, Why | Both) {
             return together(&l, id, pair, lang, true);
         }

@@ -2740,6 +2740,7 @@ async fn income_and_bills_are_private_and_not_spending_room(app: Application) ->
         .reply(Participation {
             request: Some(Help::Bill {
                 name: Some("Energy".into()),
+                detail: Default::default(),
             }),
             ..answer(Lookup::Bills)
         })
@@ -4586,5 +4587,62 @@ async fn a_cost_selection_cannot_apply_a_pending_edit_to_a_changed_plan(app: App
     assert!(text.contains("expired") && !text.contains("€70"), "{text}");
     model.assert_prompted_times(2);
     assert_eq!(board(&app, 2).await["expenses"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn group_considers_each_limit_but_intervenes_only_for_an_unresolved_commitment(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    app.command("huisie:finance-demo").await.assert_successful();
+    let group = household_chat();
+    let suggest = || Participation {
+        moment: Moment::Suggest,
+        ..interpreted(json!({"terms":{"facts":[]}}))
+    };
+    let answer = || interpreted(json!({"terms":{"facts":[]}}));
+    let _model = ConversationAgent::fake()
+        .reply(answer())
+        .reply(suggest())
+        .reply(suggest())
+        .reply(answer())
+        .reply(suggest())
+        .prevent_stray_prompts();
+    let before = board(&app, 1).await;
+    command(&app, 1, 11, "I'd feel better keeping dinner under €70.").await;
+    app.travel(9.seconds());
+    assert!(!work_once().await?);
+    command(&app, 2, 12, "Dinner is €82, but I'd love somewhere nicer for once.").await;
+    app.travel(9.seconds());
+    assert!(!work_once().await?);
+    command(&app, 3, 12, "I'm about to pay for dinner.").await;
+    app.travel(9.seconds());
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.contains("€82") && text.contains("€70") && !text.contains("€152"),
+        "{response}"
+    );
+    assert_eq!(response["disable_notification"], true);
+    command(&app, 4, 11, "Actually, dinner is €64. Are we okay now?").await;
+    app.travel(9.seconds());
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.contains("€64") && text.contains("€6 under") && !text.contains("€82"),
+        "{response}"
+    );
+    app.travel(61.seconds());
+    command(&app, 5, 12, "The other meal was €105, but we've decided against it.").await;
+    app.travel(9.seconds());
+    assert!(!work_once().await?);
+    assert_eq!(group.sent().iter().filter_map(telegram_message).count(), 2);
+    let after = board(&app, 2).await;
+    for key in ["available", "ledger", "options", "reviews", "expenses", "history"] {
+        assert_eq!(before[key], after[key]);
+    }
     Ok(())
 }

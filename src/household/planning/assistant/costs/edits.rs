@@ -39,25 +39,44 @@ impl Basket {
         self.question().is_some_and(|e| !e.needs_item() && e.needs_price())
     }
 
-    pub fn focus(&self, line: &Line) -> Value {
-        let items: Vec<_> = (1..=self.items.len())
-            .map(|id| json!({"id":id,"name":self.name(id)}))
-            .collect();
+    pub fn focus(&self, line: &Line, instruction: &mut String) -> Value {
+        let items = labels(&self.items);
         let mut data = if self.alternatives {
+            instruction
+                .push_str("\nTo select and edit together use revise.version original (1), alternative (2) or cheaper.");
             json!({"alternatives":items})
         } else if self.editable() {
+            instruction.push_str(
+                "\nUse revise for numbered items. Include every edit. Resolve paraphrases and translations against \
+                 item IDs. Quote references verbatim without prices. Use each new price ID once. A swap removes \
+                 the old item and adds the new one. Compare previews a change. Clarify keeps all edits when a \
+                 price or target is unclear. Never guess between similar items. Leave with [] retracts the edits. \
+                 For an item's ceiling use costs.limit with its exact words in items.",
+            );
+            json!({"items":items})
+        } else {
+            json!({"editable":false})
+        };
+        if self.editable() || self.alternatives {
             let prices: Vec<_> = line
                 .prices
                 .iter()
                 .enumerate()
                 .map(|(i, p)| json!({"id":i+1,"quote":p.quote}))
                 .collect();
-            json!({"items":items, "new_prices":prices})
-        } else {
-            json!({"editable":false})
-        };
+            data["new_prices"] = json!(prices);
+        }
+        if let Some(comparison) = &self.comparison {
+            instruction.push_str(
+                "\nSet revise.version to original, alternative or cheaper when named. Use its IDs for edits. \
+                 Use edit with [] to select, explain to inspect without selecting.",
+            );
+            data["version"] = json!(comparison.active());
+            data["other"] = json!({"version":comparison.inactive(),"items":labels(&comparison.other)});
+        }
         if let Some(q) = self.question() {
             if q.needs_item() {
+                instruction.push_str("\nUse pick_item for this choice. Include further edits in changes.");
                 data["choose_item"] = json!(self.candidates(q));
             } else {
                 data["missing_price"] = json!(self.subject(q));
@@ -86,7 +105,7 @@ impl Basket {
     }
 
     // A literal match can rule out a wrong ID. Indirect phrases are resolved by the agent.
-    fn matches(&self, reference: &str) -> Vec<usize> {
+    pub(super) fn matches(&self, reference: &str) -> Vec<usize> {
         let reference = ["the ", "a ", "die ", "de ", "het ", "een "]
             .into_iter()
             .find_map(|s| reference.strip_prefix(s))
@@ -101,7 +120,13 @@ impl Basket {
             .collect()
     }
 
-    fn checked_edits(&self, changes: &[CostChange], line: &Line, turn: i64) -> Option<Vec<Edit>> {
+    fn checked_edits(
+        &self,
+        changes: &[CostChange],
+        line: &Line,
+        turn: i64,
+        picked: Option<usize>,
+    ) -> Option<Vec<Edit>> {
         if changes.is_empty()
             || changes.len() > 12
             || !line.clear
@@ -168,11 +193,36 @@ impl Basket {
                 }
                 if self.items.len() > 1 && matches!(reference.as_str(), "it" | "that" | "this" | "dit" | "dat" | "die")
                 {
-                    targets = (1..=self.items.len()).collect();
+                    if let Some(item) = picked {
+                        if !targets.is_empty() && targets != [item] {
+                            return None;
+                        }
+                        targets = vec![item];
+                    } else {
+                        targets = (1..=self.items.len()).collect();
+                    }
                 }
             }
             let name = if op == CostOp::Add || targets.is_empty() {
                 Some(label(&reference)?.to_owned())
+            } else if op == CostOp::Replace
+                && targets.len() == 1
+                && let Some(id) = change.price
+            {
+                let price = &line.prices[id - 1];
+                [
+                    " compare with ",
+                    " compare to ",
+                    " compared with ",
+                    " instead of ",
+                    " rather than ",
+                ]
+                .iter()
+                .find_map(|separator| {
+                    let (new, old) = price.after.split_once(separator)?;
+                    intake::locate(old, &reference)?;
+                    label(new.trim()).map(str::to_owned)
+                })
             } else {
                 None
             };
@@ -207,23 +257,82 @@ impl Basket {
         found.next().is_none().then_some(id)
     }
 
-    pub async fn choose(&self, scope: &Scope, id: i64, d: &Discussion, item: usize, line: &Line) -> Result<Answer> {
+    pub async fn choose(
+        &self,
+        scope: &Scope,
+        id: i64,
+        d: &Discussion,
+        item: usize,
+        line: &Line,
+        changes: &[CostChange],
+    ) -> Result<Answer> {
         let Some(q) = self.question().filter(|q| q.needs_item()) else {
             return Ok(no_preview(d.language));
         };
         let mut b = self.clone();
-        let candidates = self.candidates(q);
         if !line.clear
             || line.uncertain
-            || line.unpriced_number
-            || !line.prices.is_empty()
-            || !candidates.contains(&item)
+            || line.unpriced_number && intake::conversation::choice_index(&line.text).is_none()
+            || negated(line)
+            || !self.candidates(q).contains(&item)
+            || changes.is_empty()
+                && (!line.prices.is_empty() || removing(line) || adding(line) || line.has(&[" and ", " en "]))
         {
             return Ok(self.ask(d.language));
         }
         let change = b.edits.iter_mut().find(|e| e.needs_item()).ok_or_else(unavailable)?;
         change.targets = vec![item];
         change.name = None;
+        if !changes.is_empty() {
+            let Some(extra) = self.checked_edits(changes, line, id, Some(item)) else {
+                return Ok(self.ask(d.language));
+            };
+            if !b.merge_edits(extra) {
+                return Ok(self.ask(d.language));
+            }
+        }
+        b.finish(scope, id, d, CostDecision::Edit).await
+    }
+
+    fn merge_edits(&mut self, extra: Vec<Edit>) -> bool {
+        for edit in extra {
+            if edit.targets.len() == 1
+                && let Some(previous) = self.edits.iter_mut().find(|e| e.targets == edit.targets)
+            {
+                *previous = edit;
+            } else {
+                self.edits.push(edit);
+            }
+        }
+        self.edits.len() <= 12
+    }
+
+    pub(super) async fn priced_with_edits(
+        &self,
+        scope: &Scope,
+        id: i64,
+        d: &Discussion,
+        line: &Line,
+        changes: &[CostChange],
+    ) -> Result<Answer> {
+        let Some(mut updates) = self.checked_edits(changes, line, id, None) else {
+            return Ok(self.ask(d.language));
+        };
+        let mut b = self.clone();
+        let pending = b.edits.iter_mut().find(|e| e.needs_price()).ok_or_else(unavailable)?;
+        let mut matches = updates.iter().enumerate().filter(|(_, edit)| {
+            edit.amount.is_some()
+                && edit.op == pending.op
+                && edit.targets == pending.targets
+                && edit.name == pending.name
+        });
+        let Some((index, _)) = matches.next().filter(|_| matches.next().is_none()) else {
+            return Ok(self.ask(d.language));
+        };
+        *pending = updates.remove(index);
+        if !b.merge_edits(updates) {
+            return Ok(self.ask(d.language));
+        }
         b.finish(scope, id, d, CostDecision::Edit).await
     }
 
@@ -234,6 +343,9 @@ impl Basket {
             || line.uncertain
             || line.unpriced_number
             || unit_price(line)
+            || removing(line)
+            || adding(line)
+            || line.has(&[" and ", " en "])
             || negated(line)
             || is_total(p)
             || !price(p.cents)
@@ -361,6 +473,9 @@ impl Basket {
                 if edit.op == CostOp::Remove {
                     continue;
                 }
+                if edit.name.is_some() {
+                    item.name = edit.name;
+                }
                 item.amount = edit.amount?;
                 item.actor = edit.actor;
                 item.turn = edit.turn;
@@ -373,6 +488,7 @@ impl Basket {
             }
             self.items.push(Item {
                 name: edit.name,
+                fixed: false,
                 amount: edit.amount?,
                 actor: edit.actor,
                 turn: edit.turn,
@@ -398,7 +514,7 @@ impl Basket {
         if decision == CostDecision::Clarify {
             return Ok(unknown(lang));
         }
-        let restore = self.comparing.then(|| self.original());
+        let restore = compare.then(|| self.original());
         if self.apply_edits().is_none() {
             return Ok(unknown(lang));
         }
@@ -408,21 +524,14 @@ impl Basket {
         let Some(after) = self.total() else {
             return Ok(unknown(lang));
         };
-        let mut reply = together(&l, id, self, lang, false)?;
-        if compare {
-            let current = lang.amount(before);
-            let other = reply.text;
-            let answer = plain(say!(
-                lang,
-                "The current total is {current}. With the alternative, {other}",
-                "Het huidige totaal is {current}. Met het alternatief, {other}",
-                "Die huidige totaal is {current}. Met die alternatief, {other}"
-            ));
-            return match restore {
-                Some(basket) => answer.remember(basket.context(id, &l, lang)),
-                None => Ok(answer),
-            };
+        if let Some(mut original) = restore {
+            original.comparison = Some(Comparison {
+                other: self.items,
+                alternative: false,
+            });
+            return original.show_comparison(&l, id, lang);
         }
+        let mut reply = together(&l, id, self, lang, false)?;
         if before > after {
             let saved = lang.amount(before - after);
             reply.text.push_str(&say!(
@@ -439,16 +548,22 @@ impl Basket {
 pub(super) async fn preview(scope: &Scope, id: i64, lines: &[Line], d: &Discussion, request: &Help) -> Result<Answer> {
     let lang = d.language;
     let (line, earlier) = lines.split_last().ok_or_else(unavailable)?;
-    let Some(mut basket) =
-        Basket::from_discussion(d).filter(|b| b.editable() && (d.basket.is_some() || line.prices.len() > 1))
-    else {
+    let Some(mut basket) = Basket::from_discussion(d).filter(|b| {
+        b.editable() && (d.basket.is_some() || line.prices.len() > 1)
+            || b.alternatives
+                && matches!(request, Help::Revise {version, ..} if b.requested_version(line,*version).is_some())
+    }) else {
         return Ok(no_preview(lang));
     };
     if earlier.iter().any(|l| !l.prices.is_empty() || l.uncertain) {
         return Ok(unknown(lang));
     }
     match request {
-        Help::PickItem { item, reference } => {
+        Help::PickItem {
+            item,
+            reference,
+            changes,
+        } => {
             let reference = normalized(reference);
             let literal = basket.matches(&reference);
             if !name_ok(&reference)
@@ -458,23 +573,69 @@ pub(super) async fn preview(scope: &Scope, id: i64, lines: &[Line], d: &Discussi
             {
                 return Ok(basket.ask(lang));
             }
-            basket.choose(scope, id, d, *item, line).await
+            basket.choose(scope, id, d, *item, line, changes).await
         }
         Help::Revise {
             decision: CostDecision::Leave,
             changes,
+            ..
         } => {
             if !line.clear || line.uncertain || !changes.is_empty() {
                 return Ok(basket.ask(lang));
             }
             basket.leave(scope, id, d).await
         }
-        Help::Revise { decision, changes } => {
-            let Some(edits) = basket.checked_edits(changes, line, id) else {
+        Help::Revise {
+            decision,
+            version,
+            changes,
+        } => {
+            let view = basket.requested_version(line, *version);
+            if let Some(view) = view
+                && !basket.select(view)
+            {
+                return Ok(no_preview(lang));
+            }
+            if changes.is_empty() {
+                if view.is_none()
+                    || !line.clear
+                    || line.uncertain
+                    || !line.prices.is_empty()
+                    || adding(line)
+                    || removing(line)
+                    || negated(line)
+                    || !matches!(decision, CostDecision::Edit | CostDecision::Explain)
+                {
+                    return Ok(unknown(lang));
+                }
+                let l = ledger::read(scope).await?;
+                if l.revision != d.revision {
+                    return Ok(plain(EXPIRED));
+                }
+                if *decision == CostDecision::Explain {
+                    let reply = together(&l, id, basket, lang, true)?;
+                    return Ok(plain(reply.text));
+                }
+                return together(&l, id, basket, lang, false);
+            }
+            if *decision == CostDecision::Explain {
+                return Ok(unknown(lang));
+            }
+            let Some(edits) = basket.checked_edits(changes, line, id, None) else {
                 return Ok(unknown(lang));
             };
+            let hypothetical = *decision == CostDecision::Edit
+                && line.has(&["instead of ", "in plaats van ", "in plaas van "])
+                && line.has(&["what if ", "how would ", "wat als ", "wat as "]);
             basket.edits = edits;
-            basket.finish(scope, id, d, *decision).await
+            basket
+                .finish(
+                    scope,
+                    id,
+                    d,
+                    if hypothetical { CostDecision::Compare } else { *decision },
+                )
+                .await
         }
         _ => Ok(unknown(lang)),
     }

@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 #[path = "support/authkit.rs"]
 #[allow(dead_code)]
 mod authkit;
+#[path = "support/household_choices.rs"]
+mod household_choices;
 #[path = "support/terra.rs"]
 mod terra;
 
@@ -604,10 +606,10 @@ async fn conversations(live: bool) -> Result<()> {
                 &[
                     (say("How much have we got left to spend this month?", "How much of our personal allowance is left for this month?", "How much wiggle room have I got left for personal spending this month?"), English, json!({"lookup":{"topic":"spending_room"}}), &["€140","€100"]),
                     (say("When is the gas and electricity bill due, and how much is it?", "What’s the amount and due date for the energy bill?", "What date and amount should I expect for gas and electricity?"), English,
-                        json!({"bill":{"name":say("gas and electricity","energy","gas and electricity")}}), &["€170","Monday 4 Jan","!Monthly bills total"]),
+                        json!({"bill":{"name":say("gas and electricity","energy","gas and electricity")}}), &["€170","Monday 4 Jan","!forecast","!Monthly bills total"]),
                     (say("Is that bill already included in the forecast?", "Did you already allow for that when you worked out the forecast?", "Have you already allowed for that one in the forecast?"), English,
                         if reworded || repeat {follow("why")} else {json!({"bill":{"name":null}})},
-                        &["€170","includes that payment once","whether it’s been paid","!Monthly bills total"]),
+                        &["Yes","€170","once","!Monday","!paid","!Monthly bills total"]),
                 ],
                 &[
                     (say("Could we go to Porto?", "How does our Porto idea look?", "How’s that Porto trip looking on our budget?"), English,
@@ -1364,7 +1366,7 @@ async fn the_whole_decision_checks_the_entire_visit_and_price(_app: Application)
             "checks":{"uncertain":[],"evidence":[{"field":"date","text":"Sunday"},{"field":"time","text":"10 am"}]}}});
         decision(&app,&[
             ("What’s the amount and due date for the energy bill?",json!({"bill":{"name":"energy"}}),&["€170","4 Jan"]),
-            ("Did you already allow for that when you worked out the forecast?",Value::Null,&["€170","includes that payment once"]),
+            ("Did you already allow for that when you worked out the forecast?",Value::Null,&["Yes","€170","once","!Monday","!paid"]),
         ]).await?;
         decision(&app,&[
             ("What have we got on Sunday?",agenda.clone(),&["Sunday brunch"]),

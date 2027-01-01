@@ -1,5 +1,8 @@
 use super::*;
-use intake::{conversation::Topic, prices::Line};
+use intake::{
+    conversation::Topic,
+    prices::{Line, Partial},
+};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Search {
@@ -8,9 +11,11 @@ pub(crate) struct Search {
     from: Option<i64>,
     until: Option<i64>,
     length: i64,
+    #[serde(default)]
+    travel: i64,
     after: Option<String>,
     flexible: bool,
-    cost: Option<i64>,
+    pub(super) cost: Option<i64>,
     choice: Option<i64>,
 }
 
@@ -53,18 +58,26 @@ fn time(words: &[&str], afternoon: bool) -> Option<i64> {
     }
 }
 
-// Dutch and Afrikaans "om twee uur" is a start time, not a duration.
-fn duration(words: &[&str]) -> Option<i64> {
-    let mut result = None;
+#[derive(Default)]
+struct Durations {
+    visit: Option<i64>,
+    travel: Option<i64>,
+}
+
+fn durations(words: &[&str]) -> Option<Durations> {
+    let mut parts = Durations::default();
+    let mut outward = None;
+    let mut back = None;
     for (i, w) in words.iter().enumerate() {
         let multiplier = match *w {
             "hour" | "hours" | "uur" | "uren" | "ure" => 60,
-            "minute" | "minutes" | "min" | "mins" | "minuten" | "minute." => 1,
+            "minute" | "minutes" | "min" | "mins" | "minuten" => 1,
             _ => continue,
         };
         let Some(n) = i.checked_sub(1) else { continue };
+        // Dutch and Afrikaans "om twee uur" is a start time.
         if *w == "uur"
-            && (n > 0 && matches!(words[n - 1], "om" | "tussen" | "voor" | "tot" | "vanaf")
+            && (n > 0 && matches!(words[n - 1], "om" | "tussen" | "voor" | "tot" | "vanaf" | "en")
                 || minutes(words[n]).is_some())
         {
             continue;
@@ -73,20 +86,113 @@ fn duration(words: &[&str]) -> Option<i64> {
             "an" | "a" if n > 0 && words[n - 1] == "half" => 30,
             "an" | "a" => multiplier,
             "half" => 30,
-            value => intake::cardinal(value)?.checked_mul(multiplier)?,
+            value => {
+                let mut count = intake::cardinal(value)?;
+                if n > 0
+                    && let Some(tens) = intake::cardinal(words[n - 1])
+                {
+                    if !(20..=90).contains(&tens) || tens % 10 != 0 || !(1..10).contains(&count) {
+                        return None;
+                    }
+                    count += tens;
+                }
+                count.checked_mul(multiplier)?
+            }
         };
-        if words[i + 1..].starts_with(&["and", "a", "half"]) {
+        let rest = &words[i + 1..];
+        if rest.starts_with(&["and", "a", "half"]) {
             length = length.checked_add(30)?
         }
-        if !(1..=720).contains(&length) || result.is_some() {
+        if !(1..=720).contains(&length) {
             return None;
         }
-        result = Some(length)
+        let after = rest
+            .iter()
+            .take(6)
+            .copied()
+            .take_while(|word| intake::cardinal(word).is_none())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let before = words[n.saturating_sub(6)..n].join(" ");
+        let both = [
+            "each way",
+            "in each direction",
+            "per rit",
+            "per enkele reis",
+            "per rigting",
+            "elke rigting",
+            "heen en terug per keer",
+        ]
+        .iter()
+        .any(|term| after.contains(term));
+        let there_back = [
+            "there and back",
+            "heen en terug",
+            "travel time",
+            "retour",
+            "reistijd",
+            "reistyd",
+        ]
+        .iter()
+        .any(|term| before.contains(term) || after.starts_with(term))
+            || after.starts_with("combined")
+            || before.contains("travel") && after.starts_with("in total");
+        let target = if both {
+            length *= 2;
+            &mut parts.travel
+        } else if there_back {
+            &mut parts.travel
+        } else if [
+            "to get there",
+            "to drive out",
+            "there",
+            "outbound",
+            "heen",
+            "om daar te",
+        ]
+        .iter()
+        .any(|t| after.starts_with(t))
+        {
+            &mut outward
+        } else if ["back", "to get home", "to get back", "terug", "to drive home", "home"]
+            .iter()
+            .any(|t| after.starts_with(t))
+        {
+            &mut back
+        } else {
+            &mut parts.visit
+        };
+        if target.replace(length).is_some() {
+            return None;
+        }
     }
-    result
+    if outward.is_some() || back.is_some() {
+        if parts.travel.is_some() {
+            return None;
+        }
+        parts.travel = Some(outward? + back?);
+    }
+    Some(parts)
 }
 
 fn period(text: &str, today: Date) -> Option<(Date, Date)> {
+    let mut calendar_text = text.to_owned();
+    for phrase in [
+        "payable today",
+        "paid today",
+        "pay today",
+        "paying today",
+        "due today",
+        "vandaag betalen",
+        "vandag betaal",
+    ] {
+        calendar_text = calendar_text.replace(phrase, "");
+    }
+    // “Will that work now?” still refers to the previous day and time window.
+    let text = calendar_text
+        .trim_end_matches(" now")
+        .trim_end_matches(" nu")
+        .trim_end_matches(" nou");
     let words = text
         .split_whitespace()
         .filter(|w| !w.contains(|c: char| c.is_ascii_digit()))
@@ -112,6 +218,7 @@ impl Search {
         aside: Option<&Aside>,
         today: Date,
         verified_range: bool,
+        separate_cost: bool,
     ) -> Option<std::result::Result<Self, Topic>> {
         let text = line.text.replace("-hour", " hour").replace("-minute", " minute");
         let words: Vec<_> = text
@@ -122,7 +229,9 @@ impl Search {
             Some(Aside::Search(s)) => Some(s),
             _ => None,
         };
-        let requested_length = duration(&words);
+        let times = durations(&words);
+        let requested_length = times.as_ref().and_then(|d| d.visit);
+        let travel = times.as_ref().and_then(|d| d.travel);
         let range = (|| {
             // Recover an explicit time range when the language model only recognised the date.
             let i = words
@@ -160,7 +269,8 @@ impl Search {
             ]);
         let dates = period(&line.text, today);
         let same = previous.is_some() && line.has(&["same time", "same slot", "dezelfde tijd", "dieselfde tyd"]);
-        let change = same
+        let change = travel.is_some()
+            || same
             || after_event
             || previous.is_some_and(|s| {
                 s.first.is_empty() && dates.is_some()
@@ -184,6 +294,9 @@ impl Search {
                     "klaar ",
                     "klaar om ",
                 ]) || line.text.ends_with(" only"));
+        if times.is_none() && (range.is_some() || previous.is_some() || line.has(&["minute", "hour"])) {
+            return Some(Err(Topic::WhichTime));
+        }
         if verified_range
             && requested_length.is_none()
             && !change
@@ -197,7 +310,18 @@ impl Search {
             .then_some(Err(Topic::WhichTime));
         }
         let error = || Some(Err(Topic::WhichTime));
-        if !line.clear || line.has(&[" or ", "about an hour", "less than", "more than", "at least", "at most"]) {
+        if !(line.clear
+            || separate_cost && line.partial == Some(Partial::Calendar)
+            || line.partial == Some(Partial::RoundTrip) && travel.is_some())
+            || line.has(&[
+                " or ",
+                "less than an hour",
+                "more than an hour",
+                "at least an hour",
+                "at most an hour",
+            ])
+            || !separate_cost && line.has(&["about an hour", "less than", "more than", "at least", "at most"])
+        {
             return error();
         }
         let requested = dates.map(|(a, b)| (a.to_string(), b.to_string()));
@@ -228,8 +352,17 @@ impl Search {
             search.after = None;
             search.flexible = false;
         }
-        if let Some(length) = length {
-            search.length = length
+        let old_visit = search.length - search.travel;
+        if let Some(minutes) = travel {
+            search.travel = minutes;
+            if requested_length.is_none() && old_visit == 0 {
+                return error();
+            }
+        }
+        let visit = length.unwrap_or(old_visit);
+        search.length = visit + search.travel;
+        if search.length > 1440 {
+            return error();
         }
         let afternoon = line.has(&[
             "lunch",
@@ -304,13 +437,18 @@ impl Search {
             };
             search.from = Some(start);
             // A fixed appointment can have a later alternative. A window for a shorter visit is a hard limit.
-            search.flexible = search.after.is_some() || search.first != search.last || end - start != search.length;
+            search.flexible = search.travel > 0
+                || search.after.is_some()
+                || search.first != search.last
+                || end - start != search.length;
             search.until = (search.flexible || line.has(&["only between", "no later", "must end"])).then_some(end);
         } else if let Some((start, end)) = range {
             search.from = Some(start);
-            search.flexible = end - start != search.length;
+            search.flexible = search.travel > 0 || end - start != search.length;
             search.until = (search.flexible || line.has(&["only from", "no later", "must end"])).then_some(end);
-        } else if let Some(i) = words.iter().position(|w| matches!(*w, "at" | "from" | "om" | "vanaf")) {
+        } else if let Some(i) = words.iter().enumerate().position(|(i, w)| {
+            matches!(*w, "at" | "from" | "om" | "vanaf") && !matches!(words.get(i + 1), Some(&"most" | &"least"))
+        }) {
             let Some(start) = time(&words[i + 1..], afternoon) else {
                 return error();
             };
@@ -329,10 +467,11 @@ impl Search {
             };
             search.until = Some(end);
         }
-        if line.uncertain
-            || line.prices.len() > 1
-            || line.has(&[" each", "per person", "a head", "per persoon", " elk"])
-        {
+        if separate_cost {
+            search.cost = None;
+            return Some(Ok(search));
+        }
+        if line.uncertain || line.prices.len() > 1 || per_person(line) {
             return Some(Err(Topic::FinalTotal));
         }
         if let [v] = line.prices.as_slice() {
@@ -344,7 +483,29 @@ impl Search {
         Some(Ok(search))
     }
 
-    async fn find(&self, scope: &Scope, lang: Language) -> Result<(Answer, Option<watch::Slot>)> {
+    pub(super) fn activity(line: &Line, today: Date) -> Option<Self> {
+        let (first, last) = period(&line.text, today)?;
+        let (from, until) = if line.has(&["morning", "ochtend", "oggend"]) {
+            (9, 12)
+        } else if line.has(&["evening", "tonight", "avond", "vanaand"]) {
+            (18, 22)
+        } else if line.has(&["afternoon", "middag"]) {
+            (12, 17)
+        } else {
+            return None;
+        };
+        Some(Self {
+            first: first.to_string(),
+            last: last.to_string(),
+            from: Some(from * 60),
+            until: Some(until * 60),
+            length: 60,
+            flexible: true,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn find(&self, scope: &Scope, lang: Language) -> Result<(Answer, Option<watch::Slot>)> {
         if self.first.is_empty() {
             return Ok((which_dates(lang), None));
         }
@@ -353,6 +514,7 @@ impl Search {
         let latest = self.until.unwrap_or(1439);
         let mut slots = vec![];
         let mut quoted = None;
+        let mut best: Option<calendar::Window> = None;
         if day < amsterdam_now()?.date() || day > last || last > day.checked_add(6.days())? {
             return Ok((which_dates(lang), None));
         }
@@ -375,7 +537,7 @@ impl Search {
             let Some(start) = start else {
                 return Ok((ask_time(lang), None));
             };
-            if start + self.length <= latest {
+            if start + self.length <= latest || (self.flexible && self.travel > 0 && start < latest) {
                 let Some(mut at) = calendar::instant(&date, &clock(start)) else {
                     return Ok((ask_time(lang), None));
                 };
@@ -390,11 +552,18 @@ impl Search {
                         return Ok((ask_time(lang), None));
                     };
                     at = at.max((now + 59).div_euclid(60) * 60);
-                    let window = calendar::Window {
-                        start: at,
-                        end: at + self.length * 60,
-                    };
-                    if let Some(slot) = calendar::opening(scope, window, end).await? {
+                    let window = calendar::Window { start: at, end };
+                    if at < end
+                        && let Some(slot) = calendar::opening(scope, window, self.length * 60).await?
+                    {
+                        let span = slot.end - slot.start;
+                        if span < self.length * 60 {
+                            if best.is_none_or(|b| b.end - b.start < span) {
+                                best = Some(slot);
+                            }
+                            day = day.tomorrow()?;
+                            continue;
+                        }
                         let from = calendar::local(slot.start)?.strftime("%H:%M").to_string();
                         let until = calendar::local(slot.end)?.strftime("%H:%M").to_string();
                         if calendar::instant(&date, &from) != Some(slot.start)
@@ -443,6 +612,50 @@ impl Search {
         if slots.is_empty() {
             let end = clock(latest);
             let n = self.length;
+            // A daypart query asks for the longest gap. A timed visit needs the entire duration.
+            if let Some(slot) = best.filter(|_| self.travel > 0 || self.from == Some(latest - n)) {
+                let room = (slot.end - slot.start) / 60;
+                let gap = n - room;
+                let max = room - self.travel;
+                let home = calendar::local(slot.start + n * 60)?.strftime("%H:%M").to_string();
+                let until = calendar::local(slot.end)?.strftime("%H:%M").to_string();
+                let from = calendar::local(slot.start)?.strftime("%H:%M").to_string();
+                if minutes(&until)
+                    .zip(minutes(&from))
+                    .is_none_or(|(end, start)| end - start != room)
+                {
+                    return Ok((ask_time(lang), None));
+                }
+                if self.travel == 0 {
+                    let date = lang.date(calendar::local(slot.start)?.date(), "%A %-d %b");
+                    let mut answer = plain(say!(
+                        lang,
+                        "{date} · The longest opening is {from}–{until} ({room} minutes).",
+                        "{date} · Jullie zijn het langst vrij van {from} tot {until} ({room} minuten).",
+                        "{date} · Julle is die langste vry van {from} tot {until} ({room} minute)."
+                    ));
+                    answer.useful_warning = true;
+                    return Ok((answer, None));
+                }
+                let text = if max > 0 {
+                    say!(
+                        lang,
+                        "You’d need {n} minutes including travel. Starting at {from} gets you back at {home}, {gap} minutes too late. Keep the visit to {max} minutes to be back by {until}.",
+                        "Met reistijd heb je {n} minuten nodig. Vertrek om {from} en je bent om {home} terug, {gap} minuten te laat. Houd het bezoek op {max} minuten om er om {until} te zijn.",
+                        "Met reistyd het julle {n} minute nodig. As julle om {from} ry, is julle om {home} terug, {gap} minute te laat. Hou die besoek by {max} minute om teen {until} terug te wees."
+                    )
+                } else {
+                    say!(
+                        lang,
+                        "Travel alone takes the whole opening of {room} minutes or more. Try another time?",
+                        "De reistijd neemt alle {room} minuten of meer in beslag. Een ander moment?",
+                        "Die reistyd neem al {room} minute of meer in beslag. ’n Ander tyd?"
+                    )
+                };
+                let mut answer = plain(text);
+                answer.useful_warning = true;
+                return Ok((answer, None));
+            }
             return Ok((
                 plain(say!(
                     lang,
@@ -456,7 +669,17 @@ impl Search {
         if slots.len() != 1 {
             quoted = None
         }
-        let open = slots.join("\n");
+        let mut open = slots.join("\n");
+        if self.travel > 0 {
+            let duration = self.length;
+            let travel = self.travel;
+            open.push_str(&say!(
+                lang,
+                " · {duration} minutes including {travel} for travel",
+                " · {duration} minuten waarvan {travel} reistijd",
+                " · {duration} minute met {travel} vir reis"
+            ));
+        }
         Ok((
             plain(say!(
                 lang,
@@ -467,6 +690,39 @@ impl Search {
             quoted,
         ))
     }
+}
+
+pub(super) async fn bounded(
+    scope: &Scope,
+    line: &Line,
+    aside: Option<&Aside>,
+    lang: Language,
+) -> Result<Option<Answer>> {
+    let mut search = match Search::parse(line, aside, amsterdam_now()?.date(), false, true) {
+        Some(Ok(s)) => s,
+        Some(Err(topic)) => return Ok(Some(chat_reply(topic, false, lang))),
+        None if let Some(Aside::Search(s)) = aside => s.clone(),
+        None => return Ok(None),
+    };
+    search.cost = None;
+    let (mut answer, slot) = search
+        .find(scope, lang)
+        .await
+        .unwrap_or_else(|_| (unavailable_calendar(lang), None));
+    search.choice = slot.as_ref().and_then(|s| minutes(&s.from));
+    answer.aside = Some(Aside::Search(search));
+    Ok(Some(answer))
+}
+
+fn per_person(line: &Line) -> bool {
+    let text = line
+        .text
+        .replace("each way", "")
+        .replace("each direction", "")
+        .replace("elke rigting", "");
+    [" each", "per person", "a head", "per persoon", " elk"]
+        .iter()
+        .any(|w| text.contains(w))
 }
 
 pub(super) async fn preview(
@@ -484,13 +740,43 @@ pub(super) async fn preview(
         } | Help::Follow {
             action: Follow::Dismiss | Follow::StartOver | Follow::Bought
         }
-    ) || line.has(&[" each", "per person", "a head", "per persoon", " elk"])
+    ) || per_person(line)
     {
         return Ok(None);
     }
     let lang = intake::conversation::quick_language(&line.text).unwrap_or(d.language);
     let verified_range = matches!(request, Help::Outing(q) if q.checks.uncertain.is_empty() && !q.day.is_empty() && q.start.is_some() && q.end.is_some());
-    let Some(parsed) = Search::parse(line, aside, amsterdam_now()?.date(), verified_range) else {
+    let today = amsterdam_now()?.date();
+    let Some(parsed) = Search::parse(line, aside, today, verified_range, false) else {
+        let question = line.text.rsplit(['.', '?', '!']).next().unwrap_or_default();
+        if line.clear
+            && !line.uncertain
+            && line.prices.is_empty()
+            && !verified_range
+            && line.has(&[
+                "are we free",
+                "when are we free",
+                "any free time",
+                "zijn we vrij",
+                "is ons vry",
+            ])
+            && !question.contains(|c: char| c.is_ascii_digit())
+            && ![" at ", " om ", " after ", " before ", " vanaf ", " tot ", " or "]
+                .iter()
+                .any(|term| question.contains(term))
+            && let Some(mut search) = Search::activity(line, today)
+            && search.first == search.last
+            && let Some((from, until)) = search.from.zip(search.until)
+        {
+            search.length = until - from;
+            let (mut answer, _) = search
+                .find(&scope, lang)
+                .await
+                .unwrap_or_else(|_| (unavailable_calendar(lang), None));
+            answer.useful_warning = false;
+            answer.aside = Some(Aside::Day(search.first));
+            return Ok(Some(answer));
+        }
         return Ok(None);
     };
     let mut search = match parsed {
@@ -501,6 +787,16 @@ pub(super) async fn preview(
         .find(&scope, lang)
         .await
         .unwrap_or_else(|_| (unavailable_calendar(lang), None));
+    if line.partial == Some(Partial::RoundTrip) {
+        let travel = search.travel;
+        let condition = say!(
+            lang,
+            "If the round trip takes {travel} minutes, here’s how it looks.",
+            "Als de rit heen en terug {travel} minuten duurt, dan ziet het er zo uit.",
+            "As die rit heen en terug {travel} minute duur, lyk dit so."
+        );
+        return Ok(Some(plain(format!("{condition}\n{}", answer.text))));
+    }
     search.choice = slot.as_ref().and_then(|s| minutes(&s.from));
     let exact = slot
         .as_ref()

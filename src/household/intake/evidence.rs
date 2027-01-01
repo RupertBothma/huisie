@@ -388,13 +388,18 @@ pub(super) fn clear_span(text: &str, words: &[Word], span: &str, field: Field) -
         }
         start = marker;
     }
-    let selected = &words[start..end];
-    selected.iter().zip(&tokens[start..end]).all(|(word, part)| {
-        token(&word.word) == token(part)
-            && !token(part).is_empty()
-            && matches!((word.start, word.end), (Some(start), Some(end)) if start >= 0.0 && end > start)
-            && word.confidence.is_some_and(|score| (0.85..=1.0).contains(&score))
-    }) && selected.windows(2).all(|pair| pair[0].end <= pair[1].start)
+    reliable(&words[start..end], &tokens[start..end], |_| false)
+}
+
+pub(super) fn reliable(words: &[Word], tokens: &[&str], skip: impl Fn(usize) -> bool) -> bool {
+    tokens.len() == words.len()
+        && words.iter().zip(tokens).enumerate().all(|(i, (word, part))| {
+            token(&word.word).eq_ignore_ascii_case(token(part))
+                && !token(part).is_empty()
+                && matches!((word.start, word.end), (Some(start), Some(end)) if start >= 0.0 && end > start)
+                && (skip(i) || word.confidence.is_some_and(|score| (0.85..=1.0).contains(&score)))
+        })
+        && words.windows(2).all(|pair| pair[0].end <= pair[1].start)
 }
 
 // A matching substring may leave out the least certain part of a number or time.

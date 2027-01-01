@@ -76,6 +76,60 @@ fn check(l: &ledger::Ledger, after: &forecast::Forecast, lang: Language) -> Stri
     .into()
 }
 
+fn adjustment(l: &ledger::Ledger, rule: &Rule, requested: i64, lang: Language, repair: bool) -> Option<String> {
+    let baseline = forecast::baseline(&l.state).ok()?;
+    if baseline.blocked.is_some() || baseline.missing.is_some() || baseline.warning.is_some() {
+        return None;
+    }
+    let valid = |rate| {
+        let mut candidate = rule.clone();
+        candidate.monthly = rate;
+        l.trial(&Edit::Fund { rule: candidate })
+            .is_ok_and(|plan| plan.allowed && plan.after.warning.is_none() && plan.after.on_time(&baseline, 0))
+    };
+    if repair {
+        let extra = requested - rule.monthly;
+        let mut alternative = l.state.clone();
+        let mut candidate = rule.clone();
+        candidate.monthly = requested;
+        if let Some(profile) = alternative.profile.as_mut()
+            && profile.essentials >= extra
+        {
+            profile.essentials -= extra;
+            if forecast::compare(&alternative, &Edit::Fund { rule: candidate })
+                .is_ok_and(|plan| plan.allowed && plan.after.warning.is_none() && plan.after.on_time(&baseline, 0))
+            {
+                let (extra, requested, current) =
+                    (lang.amount(extra), lang.amount(requested), lang.amount(rule.monthly));
+                return Some(say!(
+                    lang,
+                    "If you can free up {extra} a month from regular spending, {requested} works without moving other goals or using the cushion. Otherwise keep {current}. Which contribution, if any, could change?",
+                    "Als jullie elke maand {extra} vrijmaken uit gewone uitgaven, kan {requested} zonder de buffer of andere doelen te raken. Houd anders {current} aan. Welke inleg zou kunnen veranderen?",
+                    "As julle elke maand {extra} uit gewone uitgawes kan vrymaak, werk {requested} sonder om die buffer of ander doelwitte te raak. Hou anders by {current}. Watter bydrae kan verander?"
+                ));
+            }
+        }
+    }
+    let rate = forecast::highest(rule.monthly + 1, requested - 1, valid);
+    let current = lang.amount(rule.monthly);
+    Some(if let Some(rate) = rate {
+        let amount = lang.amount(rate);
+        say!(
+            lang,
+            "Try {amount} a month. That keeps the cushion and all goal dates.",
+            "Met {amount} per maand blijven de buffer en alle streefdata intact.",
+            "Met {amount} per maand behou julle die buffer en al die teikendatums."
+        )
+    } else {
+        say!(
+            lang,
+            "Keep {current} a month for now. Which other contribution, if any, could change?",
+            "Houd het voorlopig bij {current} per maand. Is er een andere inleg die mag veranderen?",
+            "Hou dit vir eers by {current} per maand. Is daar ’n ander bydrae wat kan verander?"
+        )
+    })
+}
+
 fn missing(lang: Language) -> Answer {
     plain(lang.pick(
         "I need up-to-date figures to check that. Open Money to review them.",
@@ -89,7 +143,7 @@ fn missing(lang: Language) -> Answer {
 }
 
 impl Projection {
-    pub fn render(self, l: &ledger::Ledger, id: i64, lang: Language, changed: bool) -> Result<Answer> {
+    fn render(self, l: &ledger::Ledger, id: i64, lang: Language, changed: bool, repair: bool) -> Result<Answer> {
         let today = day(&l.state.today).map_err(|_| unavailable())?;
         let mut lines = Vec::new();
         if changed {
@@ -166,19 +220,30 @@ impl Projection {
                         "Die bydrae styg van {before} na {per_month} per maand."
                     )
                 });
-                if let Some(problem) = issue(&plan, lang) {
-                    lines.push(problem);
-                } else if plan.warning.is_some()
-                    || *extra != 0 && !forecast::baseline(&l.state).is_ok_and(|before| plan.on_time(&before, *goal))
-                {
-                    lines.push(
+                let problem = issue(&plan, lang).or_else(|| {
+                    (plan.warning.is_some()
+                        || *extra != 0
+                            && !forecast::baseline(&l.state).is_ok_and(|before| plan.on_time(&before, *goal)))
+                    .then(|| {
                         lang.pick(
                             "Another goal could slip. Check the timeline.",
                             "Een doel kan vertraging oplopen.",
                             "’n Doelwit kan later klaar wees.",
                         )
-                        .into(),
-                    );
+                        .to_owned()
+                    })
+                });
+                if let Some(problem) = problem {
+                    if repair && !changed {
+                        lines.clear();
+                    }
+                    lines.push(problem);
+                    if *extra > 0
+                        && plan.missing.is_none()
+                        && let Some(suggestion) = adjustment(l, &card.rule, rate, lang, repair)
+                    {
+                        lines.push(suggestion);
+                    }
                 } else if let Some(when) = plan.goal(*goal).and_then(|g| g.funded.as_deref()) {
                     let when = date(lang, when);
                     lines.push(say!(
@@ -461,19 +526,33 @@ pub(super) async fn preview(
     {
         return Ok(None);
     }
-    let named = line.has(&[
-        "goal",
-        "deposit",
-        "target",
-        "when could",
-        "how much more",
-        "how much further",
-        "how much have we saved",
-        "hoeveel nog",
-        "spaardoel",
-        "doelwit",
-        "wanneer",
-    ]) || matches!(request, Help::Lookup { topic: Lookup::Goals });
+    let priority = d.earlier.is_none()
+        && d.current.as_ref().and_then(trip).is_some()
+        && line.prices.is_empty()
+        && line.has(&[
+            "matters more",
+            "comes first",
+            "takes priority",
+            "more important",
+            "belangrijker",
+            "belangriker",
+            "voorrang",
+        ]);
+    let named = priority
+        || line.has(&[
+            "goal",
+            "deposit",
+            "target",
+            "when could",
+            "how much more",
+            "how much further",
+            "how much have we saved",
+            "hoeveel nog",
+            "spaardoel",
+            "doelwit",
+            "wanneer",
+        ])
+        || matches!(request, Help::Lookup { topic: Lookup::Goals });
     let prior = d.projection.as_ref();
     let follow = prior.is_some()
         && (line.has(&[
@@ -484,6 +563,11 @@ pub(super) async fn preview(
             "first payment",
             "first debit",
             "would have to change",
+            "would we have to change",
+            "would we need to change",
+            "make that work",
+            "make it work",
+            "without touching",
             "would need to change",
             "what needs to change",
             "what would it take",
@@ -516,7 +600,16 @@ pub(super) async fn preview(
     }
     let l = ledger::read(scope).await?;
     let changed = !d.revision.is_empty() && d.revision != l.revision;
-    let show = |p: Projection| p.render(&l, id, lang, changed).map(Some);
+    let repair = follow
+        && line.prices.is_empty()
+        && line.has(&[
+            "change",
+            "make that work",
+            "make it work",
+            "what would it take",
+            "wat moet",
+        ]);
+    let show = |p: Projection| p.render(&l, id, lang, changed, repair).map(Some);
     if payment {
         return match split(line, d, today) {
             Ok(trial) => show(trial),
@@ -618,6 +711,22 @@ pub(super) async fn preview(
     let card = matches.next();
     if matches.next().is_some() {
         return Ok(None);
+    }
+    if priority
+        && let Some(card) = card
+        && let Some(Inquiry::Trip { rule, cushion } | Inquiry::Compare(Edit::Holiday { rule, cushion })) = &d.current
+        && let Ok(before) = forecast::baseline(&l.state)
+        && let Some(date) = before.goal(card.rule.id).and_then(|g| g.funded.as_deref())
+        && let Ok(Some(limit)) = forecast::holiday_ceiling(&l.state, rule, *cushion)
+    {
+        let when = lang.date(day(date).map_err(|_| unavailable())?, "%-d %B");
+        let (goal, trip, amount) = (&card.rule.name, &rule.name, lang.amount(limit));
+        return Ok(Some(plain(say!(
+            lang,
+            "To keep {goal} on {when} and protect your other dates, keep {trip} at or below {amount}.",
+            "Om {goal} op {when} te houden zonder andere doelen te verschuiven, besteed maximaal {amount} aan {trip}.",
+            "Om {goal} op {when} te hou sonder om ander doelwitte te skuif, bestee hoogstens {amount} aan {trip}."
+        ))));
     }
     let goal = card.map(|card| card.rule.id).or_else(|| match prior {
         Some(Projection::Goal { goal, .. })

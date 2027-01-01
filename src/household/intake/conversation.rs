@@ -37,20 +37,37 @@ pub enum Help {
         question: chat::Question,
         checks: Checks,
     },
+    /// A spending ceiling, target, margin, estimate or conditional extra. Include every price in order.
+    Terms {
+        facts: Vec<PriceFact>,
+    },
+    /// A request for ideas. Choose the most suitable activity type.
+    Explore {
+        theme: Theme,
+    },
     /// A new cost list, alternatives, a reserve or an inclusion question. One label per price.
     Costs {
         action: CostAction,
         items: Vec<String>,
+        /// Verbatim labels of costs the speakers explicitly say cannot change.
+        #[serde(default)]
+        fixed: Vec<String>,
     },
     /// All changes to the numbered items of the active preview in the latest message.
     Revise {
         decision: CostDecision,
+        /// Only when referring to a previous comparison. Otherwise null.
+        #[serde(default)]
+        version: Option<CostVersion>,
         changes: Vec<CostChange>,
     },
     /// Answer the outstanding item question with one of its possible item IDs.
     PickItem {
         item: usize,
         reference: String,
+        /// Additional edits in this answer. Item IDs still refer to the original list.
+        #[serde(default)]
+        changes: Vec<CostChange>,
     },
     /// Only two distinct everyday purchases now. Null first means the active purchase.
     Together {
@@ -68,6 +85,8 @@ pub enum Help {
     /// One named bill. Omit the name only when following up on that bill.
     Bill {
         name: Option<String>,
+        #[serde(default)]
+        detail: BillDetail,
     },
     /// Verify a particular plan's status on the board. Only include a verbatim name.
     Status {
@@ -92,6 +111,50 @@ pub enum Help {
     },
 }
 
+#[derive(Schema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceFact {
+    /// Message index from the input. Evidence must contain the quoted price and the words explaining it.
+    pub source: usize,
+    pub evidence: String,
+    pub role: Role,
+    pub subject: Subject,
+}
+
+#[derive(Schema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Cost,
+    Maximum,
+    Below,
+    Target,
+    ExtraBuffer,
+    Low,
+    High,
+    Conditional,
+    Unclear,
+}
+
+#[derive(Schema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    Whole,
+    Food,
+    Transport,
+    Admission,
+    Other,
+}
+
+#[derive(Schema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    Outdoors,
+    Indoors,
+    AtHome,
+    Creative,
+    Together,
+}
+
 #[derive(Schema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CostAction {
@@ -102,7 +165,27 @@ pub enum CostAction {
     Compare,
     Included,
     Protect,
+    Limit,
     Incomplete,
+}
+
+#[derive(Default, Schema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BillDetail {
+    #[default]
+    Summary,
+    Amount,
+    Due,
+    Forecast,
+    Payment,
+}
+
+#[derive(Schema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CostVersion {
+    Original,
+    Alternative,
+    Cheaper,
 }
 
 #[derive(Schema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +194,7 @@ pub enum CostDecision {
     Edit,
     Clarify,
     Compare,
+    Explain,
     Leave,
 }
 
@@ -335,7 +419,13 @@ pub(in crate::household) fn short_follow_up(text: &str) -> Option<Follow> {
         "back to the trip" | "back to the holiday" | "terug naar de reis" | "terug na die reis" => BackToTrip,
         "back to the purchase" | "terug naar de aankoop" | "terug na die aankoop" => BackToPurchase,
         "why" | "show why" | "waarom" | "hoekom" => Why,
-        "the earlier one" => Earlier,
+        "the earlier one"
+        | "the original"
+        | "the original one"
+        | "back to the original"
+        | "back to the original version"
+        | "terug naar de eerste"
+        | "terug na die eerste" => Earlier,
         "the latest one" | "de laatste" | "die laaste een" => Latest,
         "compare" | "compare them" | "compare both" | "vergelijk ze" | "vergelyk hulle" => Compare,
         "show me the cheaper one" | "the cheaper one" | "de goedkopere, graag" | "die goedkoper een" => Cheaper,
@@ -561,7 +651,7 @@ pub(in crate::household) async fn listen(
             Some(date.as_str()),
         ),
         Some(Aside::Bill(_)) => (
-            "A bill is known. A question about its amount, due date or forecast uses bill with name=null.",
+            "A bill is known. Follow-ups use bill with name=null and the new detail.",
             None,
         ),
         Some(Aside::Calendar | Aside::Day(_) | Aside::Search(_)) => (
@@ -592,6 +682,16 @@ pub(in crate::household) async fn listen(
          compare displays choices, cheaper/earlier/latest select one, no_deposit removes both deposit terms, \
          lower_cushion tests a smaller cushion, try_dates tests the alternative, try_price asks for a price. \
          save/save_both request confirmation, proceed is just yes, dismiss leaves it, start_over resets. Never infer approval.\n\
+         - For a request to brainstorm or suggest activities use explore, including follow-ups like 'something outdoors'. \
+         Never offer to save an activity they have not chosen. A partner's wish to wait is not consent. \
+         Stay quiet during an exchange of views. For a concrete commitment that would break a limit use suggest.\n\
+         - Use terms for an everyday spending ceiling, personal target, extra cash margin, price range or conditional add-on. \
+         In direct chat accept a stated limit alone so the next partner can supply the quote. Classify each current price in \
+         order with a verbatim excerpt containing the price. Use cost for charges, maximum for inclusive caps, below for strict \
+         ceilings, target for an ideal, extra_buffer only for extra balance above the usual floor, low and high for one estimate, \
+         conditional for a possible extra charge, unclear if ambiguous. Subject whole applies to the whole plan, food only to food, \
+         transport only to rides. Never add a limit to a cost. A separate reserve still uses costs.protect. \
+         Keep the day of an outing separate from its payment date. Keep the two partners' limits separate.\n\
          - Treat a stated price as the TOTAL by default. '€25 for two' is a single €25 purchase. Only use for_two if \
          the text explicitly says each or per person AND states a headcount of two. Use the exact unit amount span. \
          Never calculate. Two distinct purchases use together with one amount span each. To add another item, \
@@ -599,17 +699,12 @@ pub(in crate::household) async fn listen(
          Replacing a price is never an addition. If a replacement amount is given use plan with ask=follow_up, \
          not price_limit. Today or tonight on a purchase is not a payment deadline. Quote just the number and \
          currency in amount spans, excluding 'each' and 'total'.\n\
-         - For a change to numbered preview items prefer revise over costs, together or plan. Use one change per \
-         add, replace or remove, in one response. Resolve paraphrases and translations against labels. Use only \
-         item IDs from this preview and each new price ID once. Keep references verbatim without prices. \
-         A swap removes the old item and adds the new one. Use clarify with ALL changes if a target or price is \
-         unclear, even when other edits are clear. Never guess between similar items. Use compare for an alternative, \
-         even if it needs clarification. Leave with [] for retracted edits. Use pick_item to answer a pending choice.\n\
          - Use costs for a new list of prices, alternatives, protection or uncertain inclusion. \
          Combine all costs in order across speakers. Add keeps every earlier price. Replace only changes a named price. \
          Remove a named cost when dropped. Compare means alternatives. Protect means keep some cash aside before a different purchase. Included means already counted. Incomplete means \
          an item is missing a price or it is unclear if an amount is extra. Use short exact item names from messages, \
-         one noun phrase per amount in order, keeping direction and qualifiers. Never give a subtotal or calculate. A speaker switch \
+         one noun phrase per amount in order, keeping direction and qualifiers. Fixed lists only explicitly unchangeable items. \
+         Never give a subtotal or calculate. A speaker switch \
          or language switch does not start a new list. If the last speaker is about to commit to an unchecked plan \
          use suggest, even if the price was supplied earlier. Ordinary agreement is not a commitment.\n\
          - Availability at ANY specific hour, a range, same time, or a calendar and cost question uses outing. \
@@ -626,7 +721,8 @@ pub(in crate::household) async fn listen(
          Keep dates and price optional for ideas. A question about leaving those open uses follow.save.\n\
          - Did we agree, save, decide or pay? Use status with the literal item name or null for a reference. \
          Never infer a decision from a conversation. A goal's remaining funding or timeline uses lookup goals.\n\
-         - A specific bill uses bill with its name. For general questions use lookup with topic spending_room for \
+         - A specific bill uses bill with its name. Set detail to amount, due, forecast (already counted), \
+         payment (paid or not) or summary (both price and date). For general questions use lookup with topic spending_room for \
          remaining allowance, bills for fixed costs, income for salary, payday for next pay, next_event for the next \
          event only, goals for goals.\n\
          - Otherwise use plan.question.ask=afford for one purchase now, holiday for travel or 'can we go to [place]?' \
@@ -745,7 +841,9 @@ pub(in crate::household) async fn listen(
                 }
             }
         }
-        Help::Costs { .. } => request,
+        Help::Costs { .. } | Help::Terms { .. } => request,
+        Help::Explore { .. } if suggest => return Ok(None),
+        Help::Explore { .. } => request,
         Help::Idea { .. } => request,
         _ if suggest => return Ok(None),
         Help::ForTwo { unit: Some(mut unit) } => {

@@ -1,4 +1,4 @@
-# Huisie Home 1.2 — The whole plan
+# Huisie Home 1.3 — What works for both of us?
 
 **New household?** [Set up Huisie with your agent](../SETUP.md). The guided installer creates a separate Sprite and an empty household. Return here for your first plan, backups and updates.
 
@@ -58,6 +58,36 @@ The web demo and Telegram understand the same planning questions. The web demo u
 “How much do we have left?” checks this month’s personal spending room. Today’s maximum can be lower if a purchase would take cash below your minimum before payday. In the demo, ask when the energy bill is due and whether it is included in the forecast. Questions about real income and bills open **Money** behind sign-in.
 
 Calendar times use Europe/Amsterdam. Giving only a start time checks that minute. Give an end time or a duration to check the full visit. Huisie can check the family calendar without revealing private event titles. It never makes a booking.
+
+### Plan within your limits
+
+Start with a price and a time window. Either partner can add travel, change the quote or give a personal spending limit. These examples use a fictional Sunday in Amsterdam, with brunch until 13:00, €140 left for the month and €100 safe to spend today. The live calendar and your balances determine your own results.
+
+> **Pip** · A 95-minute lunch on Sunday between noon and 3 pm is €82, payable today.
+>
+> **Mo** · It is 20 minutes each way inside that window and we set a lunch limit of €70. Does that work?
+
+| Visit | Lunch limit | Home by 15:00? | Within the limit? |
+| --- | --- | --- | --- |
+| 95 minutes | €70 | 15:15, 15 minutes late | €12 over |
+| 95 minutes | €90 | 15:15, 15 minutes late | €8 under |
+| 75 minutes | €70 | 14:55, 5 minutes spare | €12 over |
+| 75 minutes | €90 | 14:55, 5 minutes spare | €8 under |
+
+There’s room for an 80-minute visit. Try “They have a €68 menu that takes an hour.” Leave at 13:00 and you’re home by 14:40 with €72 left this month. If a number in a voice note is unclear, Huisie can still check a clear window and ask about the money.
+
+**Try these conversations in separate previews**
+
+- **Two limits.** “My limit for lunch is €70.” Switch partners and ask “My limit for lunch is €90. Would €82 work for both of us?” The quote is €12 over one limit and €8 under the other. Each partner can revise their own limit.
+- **An unknown fare.** “Dinner costs €79 tonight plus a taxi.” Up to €21 is available for the taxi today. “The taxi costs €24.” The evening would be €3 over the safe amount.
+- **Compare and edit.** “€55 cinema tickets, €30 babysitter, €25 taxi home. Can we afford it?” Then “How would the €7 bus compare with the cab?” Try “The cheaper one plus €6 popcorn.” The €92 bus option becomes €98. “Back to the original” brings back €110. If the sitter and taxi are fixed, the tickets can cost up to €45.
+- **Protect other goals.** Ask “How much more do we need for our home deposit?” then “What if we save €100 more each month?” Huisie checks the cushion and the other goal dates before suggesting a contribution. It leaves changes to you.
+- **Explore first.** “Two ideas for something outdoors together on Sunday afternoon for under €30?” Suggested amounts are spending limits. Check prices and availability with the venue yourself.
+- **Pick it up later.** After a purchase check, say “I’d prefer to wait until payday.” Ask “What did we decide?” while the preview is active. Huisie distinguishes a suggestion from a saved idea or a recorded payment. Waiting doesn’t schedule a reminder.
+
+The conversation preview lasts up to 15 minutes between turns. Use **Save idea** to keep an idea on the board. Only a separate, explicit action can save a draft. Each partner still approves the same funding plan independently. Telegram gives the group a moment to finish talking and can flag a verified problem before a purchase.
+
+See the [joint planning checks](../tests/support/household_choices.rs) and [follow-up checks](../tests/support/continuations.rs) for more examples.
 
 ### Check the whole plan
 

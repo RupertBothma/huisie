@@ -1,6 +1,8 @@
 //! A short-lived itemised check can never become a single transaction.
+mod comparison;
 mod edits;
 use super::*;
+use comparison::{Comparison, labels};
 use intake::{
     conversation::{CostAction, Topic},
     prices::{Line, Price},
@@ -10,11 +12,28 @@ use intake::{
 struct Item {
     name: Option<String>,
     amount: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fixed: bool,
     actor: i64,
     turn: i64,
 }
 
 impl Item {
+    fn mentioned(&self, text: &str) -> bool {
+        let Some(name) = &self.name else { return false };
+        let name = name.to_lowercase();
+        intake::locate(text, &name).is_some()
+            || name.split_whitespace().any(|word| {
+                word.len() > 2
+                    && !matches!(
+                        word,
+                        "the" | "for" | "our" | "home" | "this" | "tonight" | "today" | "die" | "een" | "het"
+                    )
+                    && (intake::locate(text, word).is_some()
+                        || matches!(word, "babysitter" | "sitter") && intake::locate(text, "sitter").is_some())
+            })
+    }
+
     fn transport(&self) -> bool {
         self.name.as_deref().is_some_and(|name| {
             name.to_lowercase()
@@ -36,6 +55,20 @@ pub(super) struct Basket {
     edits: Vec<edits::Edit>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     comparing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comparison: Option<Comparison>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ceilings: Vec<(i64, i64)>,
+}
+
+fn total(items: &[Item]) -> Option<i64> {
+    if items.len() > 12 || items.iter().any(|i| !price(i.amount)) {
+        return None;
+    }
+    items
+        .iter()
+        .try_fold(0i64, |sum, i| sum.checked_add(i.amount))
+        .filter(|n| price(*n))
 }
 
 pub(super) fn label(name: &str) -> Option<&str> {
@@ -73,12 +106,14 @@ pub(super) fn read_basket<'de, D: serde::Deserializer<'de>>(input: D) -> std::re
             items: vec![
                 Item {
                     name: first_name,
+                    fixed: false,
                     amount: first,
                     actor: 0,
                     turn: 0,
                 },
                 Item {
                     name: second_name,
+                    fixed: false,
                     amount: second,
                     actor: 0,
                     turn: 0,
@@ -91,12 +126,68 @@ pub(super) fn read_basket<'de, D: serde::Deserializer<'de>>(input: D) -> std::re
 }
 
 impl Basket {
+    pub(super) fn capped(
+        previous: Option<&Self>,
+        line: &Line,
+        id: i64,
+        indices: &[usize],
+        ceilings: Vec<(i64, i64)>,
+        request: &Help,
+    ) -> Option<Self> {
+        let (labels, fixed) = match request {
+            Help::Costs { items, fixed, .. } => (items.as_slice(), fixed.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        let mut basket = if indices.is_empty() {
+            previous.filter(|b| b.editable() && b.edits.is_empty())?.clone()
+        } else {
+            if indices.len() < 2
+                || unit_price(line)
+                || line.unpriced_number
+                || indices.iter().any(|&i| is_total(&line.prices[i]))
+            {
+                return None;
+            }
+            Self {
+                items: indices
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &i)| entry(line, id, i, labels.get(pos).map(String::as_str)))
+                    .collect(),
+                ..Self::default()
+            }
+        };
+        for (actor, cap) in ceilings {
+            basket.ceilings.retain(|(speaker, _)| *speaker != actor);
+            basket.ceilings.push((actor, cap));
+        }
+        basket.mark_fixed(line, fixed).then_some(basket)
+    }
+
+    pub(super) fn scoped(&self) -> Option<limits::Plan> {
+        if !self.editable() || self.comparison.is_some() || !self.edits.is_empty() || self.items.iter().any(|i| i.fixed)
+        {
+            return None;
+        }
+        Some(limits::Plan::from_list(
+            self.items
+                .iter()
+                .map(|i| (i.actor, i.name.as_deref().unwrap_or_default(), i.amount)),
+            &self.ceilings,
+        ))
+    }
+
+    pub(super) fn ceiling(&self) -> Option<i64> {
+        self.ceilings.iter().map(|(_, amount)| *amount).min()
+    }
+
     pub fn per_person(unit: i64, actor: i64, turn: i64) -> Self {
         Self {
             items: vec![
                 Item {
                     name: None,
                     amount: unit,
+                    fixed: false,
                     actor,
                     turn
                 };
@@ -125,6 +216,7 @@ impl Basket {
         Some(Self {
             items: vec![Item {
                 name: Some(name.clone()),
+                fixed: false,
                 amount: *amount,
                 actor: d.speaker,
                 turn: d.reference,
@@ -134,17 +226,10 @@ impl Basket {
     }
 
     fn total(&self) -> Option<i64> {
-        if self.missing.is_some()
-            || self.alternatives
-            || self.items.len() > 12
-            || self.items.iter().any(|i| !price(i.amount))
-        {
+        if self.missing.is_some() || self.alternatives {
             return None;
         }
-        self.items
-            .iter()
-            .try_fold(0i64, |sum, i| sum.checked_add(i.amount))
-            .filter(|n| price(*n))
+        total(&self.items)
     }
 
     fn label(&self, lang: Language) -> String {
@@ -178,16 +263,13 @@ impl Basket {
         if self.each || self.items.len() < 2 || self.pending.is_some() {
             return None;
         }
+        let short = self.total()? - maximum;
         let adjustable = self
             .items
             .iter()
-            .rev()
-            .find(|item| item.transport())
-            .unwrap_or(self.items.last()?);
-        let room = maximum - (self.total()? - adjustable.amount);
-        if room <= 0 {
-            return None;
-        }
+            .filter(|item| !item.fixed && item.amount > short)
+            .max_by_key(|item| item.transport())?;
+        let room = adjustable.amount - short;
         let cap = lang.amount(room);
         if self.itemised() && adjustable.transport() {
             return Some(say!(
@@ -201,6 +283,15 @@ impl Basket {
             .name
             .as_deref()
             .unwrap_or(lang.pick("the rest", "de rest", "die res"));
+        if self.items.iter().any(|i| i.fixed) {
+            let cut = lang.amount(short);
+            return Some(say!(
+                lang,
+                "Keep {item} to {cap}, {cut} less than the quote.",
+                "Houd {item} op maximaal {cap}, {cut} minder dan de offerte.",
+                "Hou {item} by {cap}, {cut} minder as die kwotasie."
+            ));
+        }
         let limit = lang.amount(maximum);
         Some(say!(
             lang,
@@ -211,30 +302,155 @@ impl Basket {
     }
 
     fn named(&self, line: &Line) -> Option<usize> {
-        let walking = walking(line);
-        let mut matches = self.items.iter().enumerate().filter_map(|(i, item)| {
-            let name = item.name.as_deref()?.to_lowercase();
-            let found = intake::locate(&line.text, &name).is_some()
-                || name.split_whitespace().any(|word| {
-                    word.len() > 2
-                        && !matches!(
-                            word,
-                            "the" | "for" | "our" | "home" | "this" | "tonight" | "today" | "die" | "een" | "het"
-                        )
-                        && (intake::locate(&line.text, word).is_some()
-                            || walking && item.transport()
-                            || matches!(word, "babysitter" | "sitter") && line.has(&["sitter"]))
-                });
-            found.then_some(i)
-        });
+        let walk = walking(line);
+        let mut matches = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| (item.mentioned(&line.text) || walk && item.transport()).then_some(i));
         let index = matches.next()?;
         matches.next().is_none().then_some(index)
+    }
+
+    fn mark_fixed(&mut self, line: &Line, fixed: &[String]) -> bool {
+        if !line.clear || line.uncertain {
+            return fixed.is_empty();
+        }
+        for words in fixed {
+            let words = intake::conversation::normalized(words);
+            if label(&words).is_none()
+                || !line
+                    .text
+                    .split(['.', '?', '!', ';', ','])
+                    .any(|s| intake::locate(s, &words).is_some())
+            {
+                return false;
+            }
+            let [id] = self.matches(&words)[..] else { return false };
+            self.items[id - 1].fixed = true;
+        }
+        for clause in line.text.split(['.', '?', '!', ';']) {
+            if [
+                " is fixed",
+                " are fixed",
+                " staat vast",
+                " staan vast",
+                " is vas",
+                " is fixed-price",
+            ]
+            .iter()
+            .any(|ending| clause.trim().ends_with(ending))
+            {
+                let subject = clause.rsplit(',').next().unwrap_or(clause);
+                for item in &mut self.items {
+                    item.fixed |= item.mentioned(subject);
+                }
+            }
+        }
+        true
+    }
+
+    fn asks_item_limit(&self, line: &Line) -> bool {
+        if !line.prices.is_empty() || removing(line) || adding(line) {
+            return false;
+        }
+        let constrained = self.items.iter().any(|i| i.fixed)
+            || line.has(&["is fixed", "are fixed", "staat vast", "staan vast", "is vas"]);
+        let limit = line.has(&[
+            "maximum",
+            "the most we can",
+            "how much can we spend",
+            "how much could we spend",
+            "what can we spend",
+            "maximaal",
+            "hoogstens",
+        ]) || constrained
+            && line.has(&["how much for", "how much is left for", "hoeveel voor", "hoeveel vir"]);
+        limit && self.items.iter().any(|i| i.mentioned(last_clause(line)))
+    }
+
+    fn item_limit(&self, ledger: &ledger::Ledger, line: &Line, request: &[String], lang: Language) -> Answer {
+        let which = || {
+            plain(lang.pick(
+                "Which cost can change?",
+                "Welk bedrag mag veranderen?",
+                "Watter koste kan verander?",
+            ))
+        };
+        let target = match request {
+            [words] => {
+                let words = intake::conversation::normalized(words);
+                let [id] = self.matches(&words)[..] else { return which() };
+                if label(&words).is_none() || intake::locate(&line.text, &words).is_none() {
+                    return which();
+                }
+                &self.items[id - 1]
+            }
+            [] => {
+                let question = last_clause(line);
+                let named = self.items.iter().any(|item| item.mentioned(question));
+                let mut options = self
+                    .items
+                    .iter()
+                    .filter(|item| !item.fixed && (!named || item.mentioned(question)));
+                let Some(item) = options.next().filter(|_| options.next().is_none()) else {
+                    return which();
+                };
+                item
+            }
+            _ => return which(),
+        };
+        let Some(name) = target.name.as_ref().filter(|_| !target.fixed) else {
+            return which();
+        };
+        let Some(total) = self.total() else {
+            return unknown(lang);
+        };
+        let Some(limit) = ledger
+            .purchase(total, None)
+            .ok()
+            .filter(|p| !p.at_risk)
+            .and_then(|p| p.maximum)
+        else {
+            return plain(lang.pick(
+                "I can’t verify a safe limit today.",
+                "Ik kan vandaag geen veilige grens bepalen.",
+                "Ek kan vandag nie ’n veilige perk bevestig nie.",
+            ));
+        };
+        let remaining = limit.min(self.ceiling().unwrap_or(limit)) - (total - target.amount);
+        if remaining <= 0 {
+            return plain(say!(
+                lang,
+                "The other costs leave no room for {name} today.",
+                "De andere kosten laten vandaag geen ruimte voor {name}.",
+                "Die ander koste laat vandag geen ruimte vir {name} nie."
+            ));
+        }
+        let cap = lang.amount(remaining);
+        if target.amount > remaining {
+            let cut = lang.amount(target.amount - remaining);
+            return plain(say!(
+                lang,
+                "Up to {cap} for {name} today. That’s {cut} less than the quote.",
+                "Vandaag maximaal {cap} voor {name}. Dat is {cut} minder dan de offerte.",
+                "Vandag tot {cap} vir {name}. Dis {cut} minder as die kwotasie."
+            ));
+        }
+        let others = lang.amount(total - target.amount);
+        plain(say!(
+            lang,
+            "Up to {cap} for {name} today, with the other costs at {others}.",
+            "Vandaag kan {name} maximaal {cap} kosten als de rest {others} kost.",
+            "Vandag kan {name} tot {cap} kos as die res {others} kos."
+        ))
     }
 
     pub fn supply(&mut self, amount: i64, actor: i64, turn: i64) -> bool {
         let Some(name) = self.missing.take() else { return false };
         self.items.push(Item {
             name: Some(name),
+            fixed: false,
             amount,
             actor,
             turn,
@@ -349,6 +565,10 @@ impl Basket {
         self.pending = Some(extra);
         plain(text).remember(self.context(id, l, lang))
     }
+}
+
+fn last_clause(line: &Line) -> &str {
+    line.text.trim().rsplit(['.', '?', '!', ';']).next().unwrap_or_default()
 }
 
 fn protecting(line: &Line) -> bool {
@@ -584,6 +804,7 @@ fn entry(line: &Line, id: i64, index: usize, proposed: Option<&str>) -> Item {
     let price = &line.prices[index];
     Item {
         name: item_name(price, proposed),
+        fixed: false,
         amount: price.cents,
         actor: line.actor,
         turn: id,
@@ -672,22 +893,21 @@ async fn options(
         } else {
             b.named(line)
         };
-        if let Some(pick) = index.and_then(|i| b.items.get(i)) {
+        if let Some(index) = index.filter(|&i| i < b.items.len()) {
+            if negated(line) || adding(line) || removing(line) || line.uncertain {
+                return Ok(Some(unknown(lang)));
+            }
             let l = ledger::read(scope).await?;
-            let mut context = Discussion {
-                language: lang,
-                ..Default::default()
-            };
-            let reply = purchase(
-                &l,
-                id,
-                pick.name.as_deref().unwrap_or("Purchase"),
-                pick.amount,
-                "",
-                &mut context,
-            );
-            // Keep both alternatives available for another comparison. Only report the selected option.
-            return Ok(Some(plain(reply.text)));
+            if l.revision != d.revision {
+                return Ok(Some(plain(EXPIRED)));
+            }
+            let version = if index == 0 { Follow::Earlier } else { Follow::Latest };
+            let reply = b.clone().version_reply(version, &l, id, lang)?;
+            return Ok(Some(if line.has(&["if ", "als ", "as ons "]) {
+                plain(reply.text)
+            } else {
+                reply
+            }));
         }
     }
     if let [a, b] = line.prices.as_slice()
@@ -949,6 +1169,17 @@ pub(super) async fn preview(
         && !basket.edits.is_empty()
     {
         if lines.len() == 1
+            && basket.needs_price()
+            && let Help::Revise {
+                decision: intake::conversation::CostDecision::Edit,
+                version: None,
+                changes,
+            } = request
+            && changes.len() > 1
+        {
+            return basket.priced_with_edits(scope, id, d, line, changes).await.map(Some);
+        }
+        if lines.len() == 1
             && let Some(amount) = basket.answer_price(line)
         {
             return basket.clone().priced(scope, id, d, amount).await.map(Some);
@@ -977,7 +1208,81 @@ pub(super) async fn preview(
             return Ok(Some(basket.ask(lang)));
         }
     }
+    let (action, labels, fixed) = match request {
+        Help::Costs { action, items, fixed } => (Some(*action), items.as_slice(), fixed.as_slice()),
+        _ => (None, &[][..], &[][..]),
+    };
+    let named_limit = d.basket.as_ref().is_some_and(|b| b.asks_item_limit(line))
+        && match request {
+            Help::Revise {
+                decision: intake::conversation::CostDecision::Edit | intake::conversation::CostDecision::Explain,
+                changes,
+                ..
+            } => changes.is_empty(),
+            Help::Plan { question, .. } => {
+                question.amount.is_none() && matches!(question.ask, Ask::Afford | Ask::FollowUp)
+            }
+            Help::Follow {
+                action: Follow::Why | Follow::Both | Follow::PriceLimit,
+            }
+            | Help::Costs { .. }
+            | Help::Lookup {
+                topic: Lookup::SpendingRoom,
+            }
+            | Help::Chat { .. }
+            | Help::Terms { .. } => true,
+            _ => false,
+        };
+    if let Some(basket) = d.basket.as_ref().filter(|b| b.editable())
+        && (named_limit
+            || action == Some(CostAction::Limit)
+            || matches!(
+                request,
+                Help::Follow {
+                    action: Follow::PriceLimit
+                }
+            )
+            || !fixed.is_empty())
+        && line.prices.is_empty()
+    {
+        let mut basket = basket.clone();
+        if !line.clear || line.uncertain || line.unpriced_number || !basket.mark_fixed(line, fixed) {
+            return Ok(Some(unknown(lang)));
+        }
+        let l = ledger::read(scope).await?;
+        if l.revision != d.revision {
+            return Ok(Some(plain(EXPIRED)));
+        }
+        let reply = basket.item_limit(&l, line, if named_limit { &[] } else { labels }, lang);
+        return reply.remember(basket.context(id, &l, lang)).map(Some);
+    }
     let present = Basket::from_discussion(d);
+    let version = present.as_ref().and_then(|b| b.version_request(line, request));
+    let request = version.as_ref().unwrap_or(request);
+    if present.as_ref().is_some_and(Basket::has_comparison)
+        && matches!(
+            request,
+            Help::Follow {
+                action: Follow::Cheaper | Follow::Earlier | Follow::Latest
+            }
+        )
+    {
+        if line.clear
+            && !line.uncertain
+            && (!line.unpriced_number || intake::conversation::choice_index(&line.text).is_some())
+            && line.prices.is_empty()
+            && !negated(line)
+            && !adding(line)
+            && !removing(line)
+        {
+            return Ok(None);
+        }
+        return Ok(Some(plain(lang.pick(
+            "Which version should I use, and what should change?",
+            "Welke versie zal ik gebruiken en wat moet er veranderen?",
+            "Watter weergawe moet ek gebruik en wat moet verander?",
+        ))));
+    }
     let named = present.as_ref().and_then(|b| b.named(line));
     // A clear switch to walking can identify a single ride without quoting its name.
     let walk_instead = lines.len() == 1
@@ -990,14 +1295,12 @@ pub(super) async fn preview(
         && named
             .and_then(|i| present.as_ref()?.items.get(i))
             .is_some_and(Item::transport);
-    let choosing = present.as_ref().is_some_and(|b| b.alternatives) && line.prices.is_empty();
+    let choosing = present.as_ref().is_some_and(|b| b.alternatives)
+        && line.prices.is_empty()
+        && !matches!(request, Help::Revise { version: Some(_), .. });
     if matches!(request, Help::Revise { .. } | Help::PickItem { .. }) && !walk_instead && !choosing {
         return edits::preview(scope, id, lines, d, request).await.map(Some);
     }
-    let (action, labels) = match request {
-        Help::Costs { action, items } => (Some(*action), items.as_slice()),
-        _ => (None, &[][..]),
-    };
     let add = adding(line)
         || matches!(action, Some(CostAction::Add | CostAction::Combine))
             && line.prices.len() == 1
@@ -1227,7 +1530,9 @@ pub(super) async fn preview(
             if current.prices.len() == 1 {
                 let append = adding(current) || last && add;
                 if let Some(i) = target.filter(|_| !append) {
-                    item.name = list.items.remove(i).name;
+                    let old = list.items.remove(i);
+                    item.name = old.name;
+                    item.fixed = old.fixed;
                 } else if !batched
                     && (list.items.is_empty() && list.missing.is_none() && (append || combined)
                         || !list.items.is_empty() && (!append && !combined || target.is_some()))
@@ -1244,6 +1549,7 @@ pub(super) async fn preview(
             if correction(current) && current.prices.len() == 1 && !list.protected {
                 list.items = vec![Item {
                     name: None,
+                    fixed: false,
                     amount: stated,
                     actor: current.actor,
                     turn: id,
@@ -1253,7 +1559,7 @@ pub(super) async fn preview(
             }
         }
     }
-    if list.items.len() < required && !line.prices.iter().any(is_total) {
+    if !list.mark_fixed(line, fixed) || list.items.len() < required && !line.prices.iter().any(is_total) {
         return Ok(Some(unknown(lang)));
     }
     list.each = false;

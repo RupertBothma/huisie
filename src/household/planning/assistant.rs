@@ -1,7 +1,9 @@
 //! Group discussions can preview plans. Saving an idea or option requires an explicit action.
 mod context;
 mod costs;
+mod explore;
 mod follow;
+mod limits;
 mod payments;
 mod replies;
 mod slots;
@@ -13,7 +15,7 @@ use super::super::{
     calendar, home,
     intake::{
         self,
-        conversation::{Follow, Help, Language, Lookup, Prompt},
+        conversation::{BillDetail, Follow, Help, Language, Lookup, Prompt},
     },
     language::say,
     telegram::Input,
@@ -162,6 +164,12 @@ struct Discussion {
     speaker: i64,
     #[serde(default)]
     projection: Option<payments::Projection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limits: Option<limits::Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait: Option<status::Pause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    explore: Option<explore::Ideas>,
     #[serde(default)]
     quoted: Option<status::Quote>,
     current: Option<Inquiry>,
@@ -461,6 +469,9 @@ impl Discussion {
     }
 
     fn replace(&mut self, next: Inquiry) {
+        self.limits = None;
+        self.wait = None;
+        self.explore = None;
         self.basket = None;
         self.projection = None;
         self.quoted = None;
@@ -920,6 +931,15 @@ pub(crate) async fn answer(scope: Scope, id: i64, input: Input, context: Context
             return idea(text.clone(), lang).await;
         }
         if let Some(value) = intake::parse_euros(text).filter(|v| price(*v)) {
+            if d.limits.is_some() {
+                let line = intake::prices::Line::read(scope.actor_id, &(intake::euros(value), None, None));
+                let aside = topic.as_ref().and_then(|v| crypt::decrypt::<Aside>(v).ok());
+                if let Some(answer) =
+                    limits::preview(&scope, id, &[line], &d, aside.as_ref(), &Help::Terms { facts: vec![] }).await?
+                {
+                    return Ok(answer);
+                }
+            }
             if let Some(mut list) = d.basket.take() {
                 if list.needs_price() {
                     return list.priced(&scope, id, &d, value).await;
@@ -1203,7 +1223,12 @@ fn resolve_reference(request: Help, reference: Option<&str>, d: &Discussion, asi
     if matches!(aside, Some(Aside::Bill(_)))
         && (matches!(
             request,
-            Help::Lookup { topic: Lookup::Bills } | Help::Follow { action: Follow::Why }
+            Help::Lookup { topic: Lookup::Bills }
+                | Help::Follow { action: Follow::Why }
+                | Help::Bill {
+                    name: None,
+                    detail: BillDetail::Summary
+                }
         ) || matches!(unpriced, Some(Ask::Summary | Ask::FollowUp))
             || matches!(request, Help::Chat { .. })
                 && ["allow", "allowed", "included", "counted", "meegenomen", "ingereken"]
@@ -1212,7 +1237,10 @@ fn resolve_reference(request: Help, reference: Option<&str>, d: &Discussion, asi
         && ["forecast", "prognose", "voorspelling"].iter().any(mentions)
         && ["it", "that", "die", "dit", "dat"].iter().any(mentions)
     {
-        return Help::Bill { name: None };
+        return Help::Bill {
+            name: None,
+            detail: BillDetail::Forecast,
+        };
     }
     if unpriced == Some(Ask::Summary) {
         return Help::Lookup { topic: Lookup::Goals };
@@ -1257,6 +1285,7 @@ async fn conversation(
     let clear = messages
         .last()
         .and_then(|(_, message)| intake::conversation::clear_reference(message));
+    let question = clear.is_some_and(|s| s.contains('?'));
     let reference = clear.filter(|_| messages.len() == 1).map(str::to_lowercase);
     let lines: Vec<_> = messages
         .iter()
@@ -1280,7 +1309,7 @@ async fn conversation(
         && let Some(text) = &reference
         && let Some(item) = basket.pick(text)
     {
-        return basket.choose(&scope, id, &d, item, line).await.map(Some);
+        return basket.choose(&scope, id, &d, item, line, &[]).await.map(Some);
     }
     let focus = d.focus(line);
     let reading = intake::conversation::listen(messages, &focus, recent, addressed, aside.as_ref()).await?;
@@ -1301,9 +1330,28 @@ async fn conversation(
     });
     let lang = reading.language.unwrap_or(d.language);
     d.language = lang;
+    if !addressed && status::give_space(line, question, reading.suggest, &reading.request) {
+        return Ok(None);
+    }
+    if let Some(pause) = status::Pause::from_line(line) {
+        if !addressed {
+            return Ok(None);
+        }
+        d.wait = Some(pause);
+        return pause.acknowledge(lang).remember(d).map(Some);
+    }
+    if let Some(pause) = lines.iter().rev().skip(1).find_map(status::Pause::from_line) {
+        d.wait = Some(pause);
+    }
     let mut also = reading.also;
     let request = resolve_reference(reading.request, reference.as_deref(), &d, aside.as_ref());
-    let mut response = if let Some(answer) = status::preview(&scope, id, line, &d, &request).await? {
+    let mut response = if let Some(answer) = explore::preview(&scope, &lines, &d, &request).await? {
+        also = None;
+        answer
+    } else if let Some(answer) = limits::preview(&scope, id, &lines, &d, aside.as_ref(), &request).await? {
+        also = None;
+        answer
+    } else if let Some(answer) = status::preview(&scope, id, line, &d, &request).await? {
         also = also.filter(|topic| *topic != Lookup::Goals);
         answer
     } else if let Some(answer) = slots::preview(scope, id, line, &d, aside.as_ref(), &request).await? {
@@ -1331,7 +1379,7 @@ async fn conversation(
             }
             Help::Dates { first, last, .. } => agenda(&scope, &first, last.as_ref().unwrap_or(&first), lang).await,
             Help::Chat { topic } => chat_reply(topic, voice, lang),
-            Help::Bill { name } => {
+            Help::Bill { name, detail } => {
                 if also == Some(Lookup::Bills)
                     && reference.as_deref().is_some_and(|s| {
                         !["bills", "total", "totaal", "rekeningen", "rekeninge"]
@@ -1345,7 +1393,13 @@ async fn conversation(
                     Some(Aside::Bill(bill)) => Some(bill),
                     _ => None,
                 });
-                lookup(&scope, Lookup::Bills, Some(name.as_deref().unwrap_or_default()), lang).await?
+                lookup(
+                    &scope,
+                    Lookup::Bills,
+                    Some((name.as_deref().unwrap_or_default(), detail)),
+                    lang,
+                )
+                .await?
             }
             Help::Outing(request) => {
                 if request.price.is_some() && also == Some(Lookup::SpendingRoom) {
@@ -1374,6 +1428,7 @@ async fn conversation(
                     false,
                 )?
             }
+            Help::Terms { .. } | Help::Explore { .. } => costs::unknown(lang),
             Help::Status { .. } => no_preview(lang),
             Help::Together { .. } | Help::Costs { .. } | Help::Revise { .. } | Help::PickItem { .. } => {
                 chat_reply(intake::conversation::Topic::WhichPrices, voice, lang)

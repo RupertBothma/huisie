@@ -780,3 +780,6 @@ async fn a_purchase_can_grow_into_a_list_and_finish_one_detail_at_a_time() -> Re
     })
     .await
 }
+
+#[path = "continuations.rs"]
+mod continuations;

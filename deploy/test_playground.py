@@ -23,6 +23,7 @@ class PlaygroundTest(unittest.TestCase):
             self.assertEqual(env["SESSION_DRIVER"], "memory")
             self.assertEqual(env["DATABASE_URL"], env["HUISIE_FICTIONAL_DATABASE_URL"])
             self.assertEqual(env["OPENAI_BASE_URL"], "http://sprite.internal/openai/v1")
+            self.assertEqual(env["OPENAI_MODEL"], "gpt-6.1-terra")
             fresh = playground.environment(release, folder, URL, "client_fixture")
             self.assertNotEqual(env["APP_KEY"], fresh["APP_KEY"])
             self.assertEqual(fresh["HUISIE_DEMO_CLIENT_ID"], "client_fixture")

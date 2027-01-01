@@ -130,6 +130,204 @@ impl Quote {
     }
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Pause {
+    actor: i64,
+    payday: bool,
+}
+
+impl Pause {
+    pub fn from_line(line: &Line) -> Option<Self> {
+        if !line.clear
+            || !line.prices.is_empty()
+            || line.has(&[
+                "don't wait",
+                "can't wait",
+                "why wait",
+                "should we wait",
+                "shall we wait",
+                "can we wait",
+                "how long",
+                "what if",
+                "do we have to",
+                "how much",
+                "niet wachten",
+                "nie wag",
+            ])
+        {
+            return None;
+        }
+        let payday = line.has(&[
+            "payday",
+            "pay day",
+            "we get paid",
+            "when we're paid",
+            "salaris",
+            "betaaldag",
+        ]);
+        (line.has(&[
+            "let's leave it",
+            "leave it for now",
+            "hold off",
+            "hold that thought",
+            "i need to think",
+            "i'll think about",
+            "let's wait",
+            "prefer to wait",
+            "rather wait",
+            "let's pause",
+            "decide later",
+            "sleep on it",
+            "even over nadenken",
+            "liever wachten",
+            "laten we wachten",
+            "kom ons wag",
+            "later besluit",
+            "wil eers dink",
+        ]) || payday
+            && line.has(&[
+                "wait until",
+                "wait for",
+                "leave the decision",
+                "wait till",
+                "wait to",
+                "decide after",
+                "revisit",
+                "wacht tot",
+                "wag tot",
+            ]))
+        .then_some(Self {
+            actor: line.actor,
+            payday,
+        })
+    }
+
+    pub fn acknowledge(self, lang: Language) -> Answer {
+        plain(if self.payday {
+            lang.pick(
+                "Let’s leave it open until payday. I haven’t changed the plan or set a reminder.",
+                "We laten het open tot het salaris er is. Geen wijziging of herinnering ingesteld.",
+                "Ons laat dit oop tot betaaldag. Geen verandering of herinnering ingestel nie.",
+            )
+        } else {
+            lang.pick(
+                "We can leave it open. Nothing changed.",
+                "We laten het open. Er is niets veranderd.",
+                "Ons kan dit oop laat. Niks het verander nie.",
+            )
+        })
+    }
+
+    async fn recap(self, scope: &Scope, lang: Language) -> Result<String> {
+        let names = scope.names().await?;
+        let who = names.actor(self.actor, home::PARTNERS);
+        Ok(if self.payday {
+            say!(
+                lang,
+                " {who} suggested waiting until payday.",
+                " {who} stelde voor te wachten tot het salaris er is.",
+                " {who} het voorgestel om tot betaaldag te wag."
+            )
+        } else {
+            say!(
+                lang,
+                " {who} suggested deciding later.",
+                " {who} stelde voor later te beslissen.",
+                " {who} het voorgestel om later te besluit."
+            )
+        })
+    }
+}
+
+pub(super) fn give_space(line: &Line, question: bool, suggest: bool, request: &Help) -> bool {
+    if matches!(
+        request,
+        Help::Follow {
+            action: Follow::Dismiss | Follow::StartOver
+        }
+    ) {
+        return false;
+    }
+    if !question
+        && (line.has(&[
+            "decided against",
+            "sorted it",
+            "never mind",
+            "already handled",
+            "don't book",
+            "we'll skip",
+            "laat maar",
+            "hoeft niet",
+            "los dit",
+            "ons los",
+            "hang on",
+            "read it wrong",
+            "let me check",
+        ]) || matches!(
+            line.text.as_str(),
+            "deal" | "agreed" | "thanks" | "thank you" | "bedankt" | "dankie" | "prima" | "goed"
+        ))
+    {
+        return !line.has(&[
+            "can we",
+            "would that",
+            "does that",
+            "does it",
+            "are we",
+            "kan ons",
+            "kunnen we",
+        ]);
+    }
+    let imminent = line.has(&[
+        "about to",
+        "going to pay",
+        "going to order",
+        "ordering",
+        "i'll get",
+        "i'll buy",
+        "i'll pay",
+        "i'll order",
+        "i'll book",
+        "let's book",
+        "booking now",
+        "i will buy",
+        "i will book",
+        "ga betalen",
+        "ga boeken",
+        "ik koop",
+        "ek koop",
+        "ek betaal",
+        "gaan bespreek",
+        "bestel",
+    ]);
+    if !imminent && suggest && !matches!(request, Help::Idea { .. }) {
+        return true;
+    }
+    !question
+        && !imminent
+        && line.has(&[
+            "i'd prefer",
+            "i'd feel better",
+            "i'd love",
+            "i wish",
+            "let's just dream",
+            "i'd rather",
+            "ik zou graag",
+            "liever iets",
+            "ek sal graag",
+            "ek verkies",
+        ])
+        && !line.has(&[
+            "can we",
+            "would that",
+            "does that",
+            "kunnen we",
+            "kan ons",
+            "suggest",
+            "any ideas",
+        ])
+}
+
 fn subject(d: &Discussion) -> Option<(&str, Option<i64>)> {
     match d.current.as_ref()? {
         Inquiry::Buy { name, amount, .. } => Some((name, Some(*amount))),
@@ -239,6 +437,15 @@ pub(super) async fn preview(
             "agree on",
             "agreed",
             "did we decide",
+            "have we decided",
+            "leave open",
+            "left open",
+            "are we waiting for",
+            "where did we leave",
+            "besloten",
+            "besluit",
+            "staat nog open",
+            "is nog oop",
             "did we save",
             "is it saved",
             "saved on",
@@ -290,6 +497,9 @@ pub(super) async fn preview(
                 " that ",
                 "we land",
                 "we decide",
+                "leave open",
+                "we left",
+                "left open",
                 "what changed",
                 "dit ",
                 "het ",
@@ -373,6 +583,12 @@ pub(super) async fn preview(
     } else {
         return Ok(Some(choose()));
     };
+    if let Some(wait) = d.wait
+        && subject(d).is_some_and(|(previous, _)| previous.eq_ignore_ascii_case(name))
+        && card.is_none_or(|c| c.rule.status == Stage::Idea && c.actual == 0 && c.paid == 0)
+    {
+        reply.text.push_str(&wait.recap(scope, lang).await?);
+    }
     if !l.demo {
         let board = board::view(scope).await?;
         if let Some(review) = board["reviews"].as_array().and_then(|list| {

@@ -362,7 +362,7 @@ pub(super) fn event_end(date: Date, phrase: &str) -> Option<String> {
     Some(local(start + 7200).ok()?.strftime("%H:%M").to_string())
 }
 
-async fn check_window(scope: &Scope, window: Window) -> Result<(Availability, String)> {
+async fn busy(scope: &Scope, window: Window) -> Result<(Vec<(i64, i64)>, String)> {
     if !scope.is_current().await? {
         return Err(unavailable());
     }
@@ -383,9 +383,9 @@ async fn check_window(scope: &Scope, window: Window) -> Result<(Availability, St
             );
         }
         let items = events.into_iter().map(|(_, event)| event).collect();
-        Google::first_gap(window, next_midnight(&day)?, Some(ZONE), items, None)?
+        Google::intervals(Some(ZONE), items, None)?
     } else {
-        Google::open().await?.availability(window, None).await?
+        Google::open().await?.busy(window, None).await?
     };
     if !scope.is_current().await? {
         return Err(unavailable());
@@ -393,15 +393,28 @@ async fn check_window(scope: &Scope, window: Window) -> Result<(Availability, St
     Ok((result, detail))
 }
 
-pub(super) async fn opening(scope: &Scope, window: Window, latest: i64) -> Result<Option<Window>> {
-    if window.end > latest {
-        return Ok(None);
+// Return the earliest fit, or the longest shorter opening inside the hard deadline.
+pub(super) async fn opening(scope: &Scope, window: Window, duration: i64) -> Result<Option<Window>> {
+    let (intervals, _) = busy(scope, window).await?;
+    let mut at = window.start;
+    let mut best = None;
+    for (from, to) in intervals.into_iter().chain([(window.end, window.end)]) {
+        let end = from.min(window.end).div_euclid(60) * 60;
+        if end > at && best.is_none_or(|b: Window| end - at > b.end - b.start) {
+            best = Some(Window {
+                start: at,
+                end: end.min(at + duration),
+            });
+            if end - at >= duration {
+                break;
+            }
+        }
+        at = at.max((to + 59).div_euclid(60) * 60);
+        if at >= window.end {
+            break;
+        }
     }
-    match check_window(scope, window).await?.0 {
-        Availability::Unknown => Err(unavailable()),
-        Availability::Free => Ok(Some(window)),
-        Availability::Busy(alternative) => Ok(alternative.filter(|later| later.end <= latest)),
-    }
+    Ok(best)
 }
 
 pub(super) async fn check_time(
@@ -420,7 +433,8 @@ pub(super) async fn check_time(
     };
     let window = Window { start, end };
     let day = local(start)?;
-    let (result, detail) = check_window(scope, window).await?;
+    let (intervals, detail) = busy(scope, window).await?;
+    let result = Google::first_gap(window, next_midnight(&local(window.start)?)?, intervals)?;
     let when = format!(
         "{} · {from}{}",
         lang.date(day.date(), "%A %-d %b"),
