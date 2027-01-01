@@ -95,7 +95,10 @@ pub(crate) fn date_follow_up(text: &str, today: Date) -> bool {
 
 fn direct(text: &str, speech: Option<&[Word]>, today: Date, follow_up: bool) -> Option<Help> {
     let question = normalized(text);
-    let words: Vec<_> = question.split_whitespace().collect();
+    let words: Vec<_> = question
+        .split_whitespace()
+        .map(|word| word.trim_end_matches(','))
+        .collect();
     let has = |terms: &str| terms.split_whitespace().any(|term| words.contains(&term));
     // Let the agent interpret mixed requests, edits and travel quotes.
     if question.contains(['€', '$', '£'])
@@ -105,9 +108,17 @@ fn direct(text: &str, speech: Option<&[Word]>, today: Date, follow_up: bool) -> 
     {
         return None;
     }
-    let calendar = has("calendar calender agenda kalender plans planned busy free available vrij bezet besig vry")
-        || question.contains("our schedule")
-        || ["what's on ", "what do we have on ", "what is on ", "what's happening "]
+    let calendar =
+        has("calendar calender diary agenda kalender plans planned busy free available vrij bezet besig vry")
+            || question.contains("our schedule")
+            || [
+                "what's on ",
+                "what do we have on ",
+                "what is on ",
+                "what's happening ",
+                "what are we up to ",
+                "what's coming up ",
+            ]
             .iter()
             .any(|start| question.starts_with(start));
     if (calendar || !follow_up && date_follow_up(text, today))
@@ -116,10 +127,17 @@ fn direct(text: &str, speech: Option<&[Word]>, today: Date, follow_up: bool) -> 
         return Some(request);
     }
     let topic = match words.as_slice() {
+        ["what's", "coming", "up"] | ["what", "is", "coming", "up"] => return Some(Help::NextEvent {}),
+        ["what's", "next"] | ["what", "is", "next"] if !follow_up => return Some(Help::NextEvent {}),
         ["hello" | "hey" | "hi" | "hallo", "huisie"] | ["hey" | "hello" | "hi" | "hallo"] => Topic::Greeting,
-        ["test" | "testing"] | ["can", "you", "hear", "me"] | ["mic" | "microphone", "test"] => Topic::Test,
+        ["test" | "testing"] | ["mic" | "microphone", "test"] => Topic::Test,
+        [.., "can", "you", "hear", "me"] if !calendar && words.len() <= 7 => Topic::Test,
         ["testing" | "test", "1" | "one" | "123", ..] if !calendar => Topic::Test,
-        ["thanks" | "dankie" | "bedankt"] | ["thank", "you"] => Topic::Thanks,
+        ["thanks" | "dankie" | "bedankt"]
+        | ["thank", "you"]
+        | ["thanks", "that", "was", "helpful"]
+        | ["thanks", "so", "much"]
+        | ["thank", "you", "so", "much"] => Topic::Thanks,
         ["help" | "menu"] => Topic::Help,
         _ => return None,
     };

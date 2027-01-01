@@ -211,6 +211,8 @@ async fn chat_reprices_a_trip_and_checks_a_public_calendar(_app: Application) ->
         assert!(events.contains("Family dinner") && events.contains("Sunday brunch") && !events.contains("price"),"{events}");
         let next=send(&app,&guest,json!({"text":"/next"})).await;
         assert!(next["text"].as_str().unwrap().contains("Family dinner"));
+        let soon=send(&app,&guest,json!({"text":"What’s coming up?"})).await;
+        assert_eq!(soon["text"],next["text"]);
         let trip=|moment,question,amount|Participation{moment,source:0, request:Some(serde_json::from_value(
             json!({"plan":{"question":question,"checks":{"uncertain":[],"evidence":[{"field":"amount","text":amount}]}}})).unwrap())};
         let _ai=ConversationAgent::fake()
@@ -294,6 +296,8 @@ async fn spoken_calendar_questions_get_an_agenda_and_natural_follow_ups(_app: Ap
             "{text}"
         );
         assert!(!text.contains("8 Jan") && !text.contains("clash"), "{text}");
+        assert_eq!(text.matches("Amsterdam").count(), 1, "{text}");
+        assert!(text.contains("Fri 1 Jan") && text.contains("Sun 3 Jan"), "{text}");
         assert!(!week["buttons"].to_string().contains("trip") && !week["buttons"].to_string().contains("menu"));
         for query in [
             "What's on this week?",
@@ -363,17 +367,19 @@ async fn only_requested_help_shows_the_menu_and_quiet_turns_get_a_short_reply(_a
                 request: Some(Help::SpendingRoom {}),
             })
             .prevent_stray_prompts();
-        for query in ["Hi Huisie!", "Thank you!", "hmm"] {
+        for query in ["Hi Huisie!", "Thank you!", "Hi there bot, can you hear me?", "hmm"] {
             let turn = send(&app, &guest, json!({"text":query})).await;
             assert_eq!(turn["buttons"], json!([]));
             assert!(turn["text"].as_str().unwrap().len() < 100);
         }
+        let thanks = send(&app, &guest, json!({"text":"Thanks, that was helpful."})).await;
+        assert_eq!(thanks["text"], "You’re welcome!");
         let edit = send(&app, &guest, json!({"text":"Add dinner to our calendar this week"})).await;
         assert!(edit["text"].as_str().unwrap().contains("can’t change it"), "{edit}");
         let finance = send(
             &app,
             &guest,
-            json!({"text":"How much money do we have free this week?"}),
+            json!({"text":"Thanks, how much money do we have free this week?"}),
         )
         .await;
         assert!(finance["text"].as_str().unwrap().contains("€140"), "{finance}");

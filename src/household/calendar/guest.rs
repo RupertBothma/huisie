@@ -43,11 +43,15 @@ async fn note(first: Date, last: Date) -> String {
     let Ok(dates) = holidays().await else {
         return "\nGoogle Calendar holidays unavailable. Checked sample events only.".to_owned();
     };
-    dates
+    let days: String = dates
         .into_iter()
         .filter(|(date, _)| *date >= first && *date <= last)
-        .map(|(date, name)| format!("\nGoogle Calendar · {name}, {} (all day).", date.strftime("%-d %b")))
-        .collect()
+        .map(|(date, name)| format!("\n{} · {name}", date.strftime("%-d %b")))
+        .collect();
+    if days.is_empty() {
+        return days;
+    }
+    format!("\n\nAll day · Google Calendar{days}")
 }
 
 fn events() -> Result<Vec<(i64, Value)>> {
@@ -97,9 +101,12 @@ pub(super) async fn check(windows: &[Window], start: Date, end: Date) -> Result<
         let date = local(at)?;
         if at + 7200 > windows[0].start && date.date() <= end {
             let title = event["summary"].as_str().ok_or_else(unavailable)?;
+            if lines.is_empty() {
+                lines.push("Plans · Amsterdam time".to_owned());
+            }
             lines.push(format!(
-                "{} · {title}, {}–{} (Amsterdam).",
-                date.strftime("%A %-d %b"),
+                "{} · {}–{} · {title}",
+                date.strftime("%a %-d %b"),
                 date.strftime("%H:%M"),
                 local(at + 7200)?.strftime("%H:%M")
             ));
