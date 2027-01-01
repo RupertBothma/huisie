@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import urllib.parse
 import subprocess
@@ -181,7 +182,12 @@ def operate(action, file=None):
         run(fly.CURRENT, action)
     elif action == "check":
         run(fly.CURRENT, action)
-        if fly.query("url")["auth"] == "public":
+        public = fly.query("url")["auth"] == "public"
+        directory = fly.execute(fly.ROOT, "readlink", "-f", "current", show=False).decode().strip()
+        match = re.fullmatch(re.escape(fly.ROOT) + "/releases/([a-f0-9]{40})", directory)
+        c.require(match, "Unexpected active release directory.")
+        fly.verify_roles(match[1], public=public)
+        if public:
             sprite.surface(url)
     elif action == "stop":
         fly.set_auth("sprite")

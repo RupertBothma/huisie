@@ -85,14 +85,54 @@ pub(super) fn price_reference(text: &str, cents: i64) -> bool {
             .any(|word| trip_noun(word) || matches!(word, "it" | "instead" | "dit" | "eerder" | "daarvan"))
 }
 
+pub(super) fn replacement_total(text: &str) -> Option<i64> {
+    let lower = text.to_lowercase();
+    if not_euro_total(&lower) || options(&lower).is_some() {
+        return None;
+    }
+    let (before, price) = lower.trim_end_matches(['?', '!', '.']).split_once('€')?;
+    if before.contains(|c: char| c.is_ascii_digit())
+        || before
+            .split_whitespace()
+            .any(|w| matches!(w, "deposit" | "cushion" | "aanbetaling" | "deposito" | "buffer"))
+    {
+        return None;
+    }
+    let price = if let Some(price) = price.strip_suffix(" instead") {
+        price
+    } else if ["price to ", "price up to ", "price down to ", "prijs naar ", "prys na "]
+        .iter()
+        .any(|s| before.ends_with(s))
+    {
+        price
+    } else {
+        return None;
+    };
+    amount(&format!("€{price}"))
+}
+
 pub(super) fn separate_trip(text: &str) -> bool {
     let lower = text.to_lowercase();
     let mut words = lower.split_whitespace().peekable();
     while let Some(word) = words.next() {
-        if matches!(
+        if !matches!(
             word,
-            "another" | "new" | "separate" | "different" | "ander" | "andere" | "nieuwe" | "nuwe"
-        ) && words
+            "a" | "een"
+                | "’n"
+                | "'n"
+                | "another"
+                | "new"
+                | "separate"
+                | "different"
+                | "ander"
+                | "andere"
+                | "nieuwe"
+                | "nuwe"
+        ) {
+            continue;
+        }
+        words.next_if(|word| amount(word).is_some());
+        if words
             .peek()
             .is_some_and(|noun| trip_noun(noun.trim_end_matches(|c: char| !c.is_alphabetic())))
         {
@@ -110,6 +150,7 @@ pub(super) fn not_euro_total(s: &str) -> bool {
             "per night",
             "/night",
             "per person",
+            "per head",
             "per nacht",
             "per nag",
             "per persoon",
@@ -117,7 +158,8 @@ pub(super) fn not_euro_total(s: &str) -> bool {
         ]
         .iter()
         .any(|label| s.contains(label))
-        || s.split_whitespace().any(|word| token(word) == "each")
+        || locate(s, "a head").is_some()
+        || s.split_whitespace().any(|word| matches!(token(word), "each" | "elk"))
 }
 
 pub(super) fn quote_amount(span: &str) -> Option<i64> {
@@ -293,7 +335,7 @@ fn currency(s: &str) -> bool {
     matches!(token(s).to_lowercase().as_str(), "eur" | "euro" | "euros")
 }
 
-pub(super) fn locate(text: &str, span: &str) -> Option<usize> {
+pub(in crate::household) fn locate(text: &str, span: &str) -> Option<usize> {
     let tokens: Vec<_> = text.split_whitespace().collect();
     let target: Vec<_> = span.split_whitespace().collect();
     if target.is_empty() {
@@ -475,6 +517,42 @@ fn relative_day(name: &str, today: Date) -> Option<Date> {
     today.checked_add(days.days()).ok()
 }
 
+// Only complete, single-clock questions. Ranges, prices and ambiguous hours go through the agent.
+pub(super) fn availability(question: &str, today: Date) -> Option<(Date, String)> {
+    let words: Vec<_> = question.split_whitespace().collect();
+    let rest = match words.as_slice() {
+        ["are", "we", "free" | "available", rest @ ..] => rest.strip_prefix(&["on"]).unwrap_or(rest),
+        ["zijn" | "kunnen", "we" | "wij", rest @ ..] | ["is" | "kan", "ons", rest @ ..] => rest,
+        _ => return None,
+    };
+    let [day, "at" | "om", clock, tail @ ..] = rest else {
+        return None;
+    };
+    let day = relative_day(day, today)?;
+    let tail = tail.strip_prefix(&["uur"]).unwrap_or(tail);
+    let tail = match tail {
+        ["vrij" | "vry", rest @ ..] => rest,
+        _ => tail,
+    };
+    let lunch = matches!(
+        tail,
+        ["for" | "voor" | "vir", "lunch" | "middagete"] | ["samen", "lunchen"] | ["lunchen"]
+    );
+    if !tail.is_empty() && !lunch {
+        return None;
+    }
+    let time = match *clock {
+        value if valid_time(value) => value.to_owned(),
+        "noon" => "12:00".to_owned(),
+        value => match cardinal(value)? {
+            12 if lunch => "12:00".to_owned(),
+            hour @ 13..=23 => format!("{hour}:00"),
+            _ => return None,
+        },
+    };
+    Some((day, time))
+}
+
 pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, Date)> {
     let tokens: Vec<_> = text.split_whitespace().collect();
     let mut found = None;
@@ -490,8 +568,10 @@ pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, 
         let (start, end, size) = match word.as_str() {
             "week" | "weekend" | "naweek" => {
                 let weekend = word != "week";
+                let rest = !weekend && i >= 3 && tokens[i - 3..i].join(" ").eq_ignore_ascii_case("rest of the");
                 let next = match before.as_str() {
                     "this" | "deze" | "dit" | "hierdie" | "coming" => false,
+                    "the" if rest => false,
                     "the" | "het" | "die" if weekend => false,
                     "next" | "volgende" => true,
                     _ => return None,
@@ -502,7 +582,7 @@ pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, 
                 } else {
                     first
                 };
-                (start, last, 2)
+                (start, last, if rest { 4 } else { 2 })
             }
             _ => {
                 let Some(mut day) = relative_day(&word, today) else {
@@ -528,6 +608,54 @@ pub(super) fn calendar_period(text: &str, today: Date) -> Option<(String, Date, 
         found = Some((tokens[i + 1 - size..=i].join(" "), start, end));
     }
     found
+}
+
+pub(super) fn date_span(phrase: &str, value: &str, today: Date) -> bool {
+    let phrase = token(phrase);
+    if spoken_date(phrase, value, today) {
+        return true;
+    }
+    let Ok(date) = value.parse::<Date>() else { return false };
+    if calendar_period(phrase, today)
+        .is_some_and(|(span, first, last)| span == phrase && (date == first || date == last))
+    {
+        return true;
+    }
+    let (phrase, base) = match phrase.rsplit_once(' ') {
+        Some((phrase, year)) if year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()) => {
+            if year.parse::<i16>().ok() != Some(date.year()) {
+                return false;
+            }
+            (phrase, date)
+        }
+        _ => (phrase, today),
+    };
+    if spoken_date(phrase, value, base) {
+        return true;
+    }
+    let lower = phrase.to_lowercase().replace(['–', '—', '-'], " ");
+    let mut words = lower
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "to" | "tot" | "through"));
+    let Some(a) = words.next() else { return false };
+    let Some(b) = words.next() else { return false };
+    let c = words.next();
+    if words.next().is_some() {
+        return false;
+    }
+    let (month, first, last) = if cardinal(a).is_some() {
+        (c.unwrap_or(b), a, b)
+    } else {
+        (a, b, c.unwrap_or(b))
+    };
+    [first, last]
+        .iter()
+        .any(|d| spoken_date(&format!("{d} {month}"), value, base))
+}
+
+pub(super) fn mentioned_date(text: &str, date: &str, today: Date) -> bool {
+    let tokens: Vec<_> = text.split_whitespace().collect();
+    (1..=5).any(|n| tokens.windows(n).any(|part| date_span(&part.join(" "), date, today)))
 }
 
 pub(super) fn spoken_date(phrase: &str, value: &str, today: Date) -> bool {

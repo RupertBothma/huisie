@@ -20,7 +20,7 @@ pub(crate) async fn seed_room(name: &str, expires: i64) -> Result<()> {
         }
         tx.query("CREATE TABLE guest_room (name TEXT PRIMARY KEY, expires INTEGER NOT NULL,
             actor INTEGER NOT NULL CHECK(actor IN (1,2)), turns INTEGER NOT NULL DEFAULT 0) STRICT").statement().await?;
-        tx.query("CREATE TABLE guest_chat (id INTEGER PRIMARY KEY, body TEXT NOT NULL, context TEXT, expires INTEGER NOT NULL) STRICT")
+        tx.query("CREATE TABLE guest_chat (id INTEGER PRIMARY KEY, body TEXT NOT NULL, context TEXT, topic TEXT, expires INTEGER NOT NULL) STRICT")
             .statement().await?;
         db::query!(tx, "INSERT INTO guest_room(name,expires,actor) VALUES({name},{expires},1)").insert().await?;
         let state = figures(amsterdam_now()?.date())?;
@@ -67,8 +67,8 @@ pub(crate) async fn switch(enabled: bool) -> Result<bool> {
     if changed == 1 {
         // A pending answer, save button or purchase link must never cross the boundary.
         db::query!(
-            "UPDATE home_notices SET claimed=1, payload=NULL, answer_id=NULL, expires_at=0
-                    WHERE kind='link' AND token LIKE 'command:%'"
+            "UPDATE home_notices SET claimed=1, payload=NULL, cancel_token=NULL, topic=NULL, answer_id=NULL, expires_at=0
+                    WHERE (kind='link' AND token LIKE 'command:%') OR check_after IS NOT NULL"
         )
         .update()
         .await?;

@@ -1,4 +1,4 @@
-# Huisie Home 1.0
+# Huisie Home 1.1 — Conversational Intelligence
 
 **New household?** [Set up Huisie with your agent](../SETUP.md). The guided installer creates a separate Sprite and an empty household. Return here for your first plan, backups and updates.
 
@@ -37,6 +37,71 @@ Talk to each other as usual in the private household group. A message like “Th
 Huisie waits for about eight seconds of quiet. Another message restarts the pause. It considers one reply for the exchange and tries to stay quiet for casual chat, thanks and questions you’ve already settled. Automatic replies arrive silently. A concrete proposal can prompt a suggestion, at most once a minute. A follow-up or a fresh question can still get an answer. If Huisie misses something, reply to its message, mention the bot or use a command for a direct response.
 
 Send `/start` for **Check purchase**, **New idea**, **Plan a trip**, **Calendar**, **Goals**, **Finances** or **Things to decide**. You can pin the menu. Use Telegram’s Reply on a specific preview to choose it when discussing several ideas.
+
+### Things you can say
+
+The web demo and Telegram understand the same planning questions. The web demo uses fictional finances and a separate calendar. In Telegram, either partner can give the total and the other can add the deposit and deadlines. A calendar question in between leaves the quote available for the rest of its 15 minutes.
+
+| Try saying | What to expect |
+| --- | --- |
+| “Can we buy the €80 headphones? And what’s next on the calendar?” | One reply with both checks. A calendar outage leaves the spending check available. |
+| “Why?”, “Waarom?” or “Hoekom?” | Huisie checks the current figures again and explains the limit or the change to your savings. |
+| “Can we buy the €80 headphones and the €50 shoes together?” | A single €130 affordability check. Record the purchases separately after buying. |
+| “And also €50 for dinner?” after €60 headphones | Check €110 together. “Actually, €55 instead” about the headphones changes their price. |
+| “Dinner on Saturday at 19:00 for €80?” then “Actually €80 each, two of us.” | Check the calendar and what you can spend today. The correction tests €160 for both people. |
+| “Are we free on Sunday from 12:00 to 14:00?” then “Same time Saturday?” | Check the whole two hours on each day. If the time is busy, look for a later opening of the same length that day. |
+| “No deposit after all” | The preview drops the deposit and its due date. The total and final deadline stay the same. |
+| “What could we spend without moving the car?” | For the active trip, Huisie looks for a price that preserves the current goal dates. |
+| “Compare them” or “De goedkopere, graag” | Compare two prices or pick the cheaper option. If a price or date change could fit two trips, choose the destination first. |
+| “Save both” | Check the prices and tap **Save both options** to save. “Go ahead” can try a clear alternative. It never saves, spends, books or votes. |
+
+“How much do we have left?” checks this month’s personal spending room. Today’s maximum can be lower if a purchase would take cash below your minimum before payday. In the demo, ask when the energy bill is due and whether it is included in the forecast. Questions about real income and bills open **Money** behind sign-in.
+
+Calendar times use Europe/Amsterdam. Giving only a start time checks that minute. Give an end time to check the full visit. Huisie can check the family calendar without revealing private event titles. It never makes a booking.
+
+### Pick up where you left off
+
+> **Pip** · What if we spent €900 on a trip to Seville?
+>
+> **Huisie** · When is the final payment due?
+>
+> **Mo** · Could we buy €60 headphones?
+>
+> **Huisie** · That fits. You’d have €80 left this month.
+>
+> **Pip** · Back to Seville.
+>
+> **Huisie** · Seville · €900. When is the final payment due?
+>
+> **Mo** · 2027-06-30
+
+This example uses fictional figures. The second partner can answer the missing question, change one figure or switch languages. “Terug na die reis” and “Terug naar de reis” also work. A price by itself can be enough. If Huisie asks what it’s for, type “a purchase” or “a trip” instead of entering it again.
+
+The conversation keeps one interrupted purchase or trip by reference. Returning checks that the original preview still belongs to this chat and hasn’t expired. A side question doesn’t extend those 15 minutes. A fresh calculation uses the current plan. “Start over” clears the conversational focus. Use **Things to decide** for saved trip options.
+
+**Two people, one bill.** Ask “We’re two people. Is Saturday at 7 pm clear for dinner, and can we afford €80 each?” Huisie checks the slot and the €160 total. “€80 for two” means €80 in total. If the last price was for one person, “That’s each. There are two of us” corrects the calculation. “Two courses” and “two hours” don’t count as a headcount.
+
+### Follow up on a saved idea
+
+If a purchase doesn’t fit, tap **Save idea**. That adds an unfunded card. **Check again** runs the calculation against the current figures. In the web demo it stays inside that visitor’s session.
+
+In the private group, both partners must opt in with `/notifications`. Then tap **Tell us when it fits** on the saved idea. An outing with a verified start and end time checks that exact window too. A **budget only** label means availability isn’t part of the alert.
+
+The existing worker checks the saved price against spending room, the cash minimum and the savings forecast. An unknown result never counts as a fit. The group gets at most one board link, without prices or private calendar details, between 07:00 and 22:00 Amsterdam time. The check runs after about a minute and then every 15 minutes while the worker is awake. It ends at the earlier of the outing’s start and 30 days. Changing the idea’s name, next step or status retires the check.
+
+Either partner can use **Cancel this alert** after the chat preview expires. `/stop` cancels all pending alerts. Re-enabling notifications won’t revive them. The reminder keeps encrypted check details separately from the chat and is excluded from backups. No money moves and no event is booked.
+
+### How 1.1 handles a conversation
+
+We used [REA](https://github.com/morluto/rea) to inspect six files from the [Rasa Open Source 3.6.21 wheel](https://pypi.org/project/rasa/3.6.21/) without running it. These design ideas became Rust behaviours shared by Telegram and the web demo.
+
+| Reference | What Huisie does |
+| --- | --- |
+| [Forms and the next required slot](https://github.com/RasaHQ/rasa/blob/3.6.21/rasa/core/actions/forms.py#L432-L483) | Keep verified amounts and dates. Ask for the missing detail and accept a reply from either partner. |
+| [Tracker events](https://github.com/RasaHQ/rasa/blob/3.6.21/rasa/shared/core/trackers.py#L478-L513) and [switching tasks in the financial demo](https://github.com/RasaHQ/financial-demo/blob/main/actions/actions.py#L790-L915) | [Pause and resume](../src/household/planning/assistant/context.rs) one check, with explicit reset and expiry. |
+| [Two-stage fallback](https://github.com/RasaHQ/rasa/blob/3.6.21/rasa/core/actions/two_stage_fallback.py#L31-L72) | Ask a specific question when a direct reply is unclear. After a second miss on a priced preview, offer a concrete way to continue. |
+
+Both tools were used for research only. The existing Rust planner calculates the amounts, checks the dates and enforces the two-person approval rules. [Telegram tests](../tests/home.rs) and [web tests](../tests/playground.rs) exercise these behaviours with fictional households.
 
 ### Reading a timeline
 
@@ -107,6 +172,8 @@ export ORG=personal SPRITE="$(python3 -B deploy/host.py name)"
 python3 -B deploy/home_sprite.py check
 python3 -B deploy/home_sprite.py backup
 ```
+
+The check verifies that the HTTP service and worker are running the release selected on the Sprite. If the public URL returns 502, check both registrations before changing credentials. An HTTP endpoint can exist without a process behind it.
 
 **Backups are manual.** Run the Sprite backup after the first plan, regularly and before changes. It exports an encrypted SQLite snapshot to the Mac and verifies a restore offline. Keep the recovery key separate from encrypted copies. See [recovery](#updates-recovery-and-deletion) below.
 

@@ -88,7 +88,7 @@ def target(private=True, binding=None):
     return url
 
 
-def guard_services(services, starting=False):
+def guard_services(services, starting=False, *, public=False):
     require("http" in services and services.keys() <= ROLES.keys(), "Unexpected service inventory.")
     for name, service in services.items():
         process = service.get("process") or {}
@@ -96,7 +96,13 @@ def guard_services(services, starting=False):
             require(process.get("argv") == ROLES[name] and process.get("cwd") == CURRENT and not process.get("shell"),
                     f"The {name} service has an unexpected command. It was left untouched.")
         endpoint = service.get("endpoint")
-        require(not service.get("grants"), "Review the existing service grants privately.")
+        grants = service.get("grants") or []
+        if grants:
+            # Only a read-only health check of the published HTTP role expects Fly's public grant.
+            require(public and name == "http" and service.get("exposure") == "public" and len(grants) == 1
+                    and grants[0].get("scope") == "org"
+                    and grants[0].get("source") == {"labels_all": ["sprite_public_internet"]},
+                    "Review the existing service grants privately.")
         if name == "http":
             require(endpoint == {"port": 8080, "protocol": "http"}, "Unexpected HTTP endpoint.")
         else:
@@ -156,9 +162,10 @@ def set_services(state):
     print("Saved service state for both roles:", state)
 
 
-def verify_roles():
-    guard_services(query("services", "list")["services"])
-    sha = revision()
+def verify_roles(sha=None, *, public=False):
+    guard_services(query("services", "list")["services"], public=public)
+    if sha is None:
+        sha = revision()
     for role in ROLES:
         runtime = query("services", "status", role)["data"]["runtime"]
         require(runtime.get("running") and runtime.get("ready"), f"The {role} service is unavailable.")

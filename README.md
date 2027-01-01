@@ -16,6 +16,12 @@ We can try a new priority on the [shared Kanban board](https://rupertbothma.gith
 
 Try **“Are we free on Friday?”** as a voice note, or type a question of your own. The web chat runs the household agent with fictional finances and events. You can play both partners. No Telegram account needed.
 
+**New in [1.1 · Conversational Intelligence](docs/production.md#pick-up-where-you-left-off)**
+
+Start a €900 trip to Seville, check a €60 purchase, then say **“Back to Seville.”** Either partner can pick up where you left off, even in a different language. Try **“We’re two people. Is Saturday at 7 pm clear for dinner, and can we afford €80 each?”** Huisie checks both the calendar and the €160 total.
+
+In a private Telegram household, [request a one-time alert](docs/production.md#follow-up-on-a-saved-idea) when a saved idea fits the budget and, if you gave exact hours, the calendar.
+
 ## Set up your own Huisie
 
 Copy this into a coding agent that can work on your Mac.

@@ -6,6 +6,7 @@ pub mod decisions;
 pub mod goals;
 pub(crate) mod home;
 pub mod intake;
+mod language;
 pub mod memory;
 mod partners;
 pub mod pi;

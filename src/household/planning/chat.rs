@@ -651,7 +651,11 @@ pub(in crate::household) async fn follow_up(scope: &Scope, message: i64, amount:
 }
 
 pub(super) fn price_change(previous: Inquiry, amount: i64) -> Option<Inquiry> {
-    let q = Question {
+    continued(previous, &new_price(amount))
+}
+
+pub(in crate::household) fn new_price(amount: i64) -> Question {
+    Question {
         ask: Ask::FollowUp,
         name: None,
         amount: Some(amount),
@@ -663,8 +667,7 @@ pub(super) fn price_change(previous: Inquiry, amount: i64) -> Option<Inquiry> {
         position: None,
         before: None,
         cushion: None,
-    };
-    continued(previous, &q)
+    }
 }
 
 pub(in crate::household) async fn ask(

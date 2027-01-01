@@ -36,6 +36,28 @@ class PrivateBoard(unittest.TestCase):
         c.write_private(home.PRIVATE / "workos.json", dict(WORKOS_CLIENT_ID="client_fixture",
                         HUISIE_EMAIL_A="ari@example.test", HUISIE_EMAIL_B="jo@example.test"))
 
+    def test_private_check_detects_an_endpoint_without_a_server_or_worker(self):
+        sha = "a" * 40
+        release = f"{fly.ROOT}/releases/{sha}\n".encode()
+        endpoint = {"endpoint": {"port": 8080, "protocol": "http"}, "exposure": "public",
+                    "grants": [{"scope": "org", "source": {"labels_all": ["sprite_public_internet"]}}]}
+        roles = {name: {"process": {"argv": argv, "cwd": fly.CURRENT}} for name, argv in fly.ROLES.items()}
+        roles["http"].update(endpoint)
+        runtime = {"data": {"runtime": {"running": True, "ready": True}}}
+        with mock.patch.object(hs, "target", return_value="https://home.example.test"), \
+                mock.patch.object(hs, "run"), mock.patch.object(hs.sprite, "surface") as surface, \
+                mock.patch.object(fly, "execute", return_value=release), mock.patch.object(fly, "query") as query, \
+                mock.patch.object(fly, "fly", side_effect=lambda *a: f"huisie role={a[2]} build={sha}".encode()):
+            for bad in ({"http": endpoint}, {"http": roles["http"]},
+                        {**roles, "http": {**roles["http"], "grants": [{"scope": "org", "source": {}}]}}):
+                query.side_effect = [{"auth": "public"}, {"services": bad}]
+                with self.assertRaises(c.Stop):
+                    hs.operate("check")
+            surface.assert_not_called()
+            query.side_effect = [{"auth": "public"}, {"services": roles}, runtime, runtime]
+            hs.operate("check")
+            surface.assert_called_once()
+
     def test_only_workos_identities_are_accepted(self):
         env = home.environment()
         self.assertNotIn("TELEGRAM_WEBHOOK_SECRET", env)

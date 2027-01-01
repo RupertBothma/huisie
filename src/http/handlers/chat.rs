@@ -112,25 +112,38 @@ pub async fn store(session: Session, Valid(input): Valid<Message>) -> Result<Jso
         (None, None, None) if !question.is_empty() => ("text", None, None),
         _ => laravel::abort!(422),
     };
-    let mut previous = if let Some(target) = input.reply_to {
-        db::query!("SELECT context FROM guest_chat WHERE id={target} AND expires>{now}")
-            .scalar::<Option<String>>()
+    let (previous, topic) = if let Some(target) = input.reply_to {
+        let row = db::query!("SELECT context,topic FROM guest_chat WHERE id={target} AND expires>{now}")
+            .select_one()
             .await?
-            .or_abort(410)?
+            .or_abort(410)?;
+        (row.try_get("context")?, row.try_get("topic")?)
     } else {
-        db::query!(
-            "SELECT context FROM guest_chat WHERE expires>{now} AND context IS NOT NULL ORDER BY id DESC LIMIT 1"
+        // A side question can retain the hours without extending a price preview.
+        match db::query!(
+            "SELECT context, FIRST_VALUE(topic) OVER (ORDER BY id DESC) AS latest FROM guest_chat
+             WHERE expires>{now} ORDER BY context IS NOT NULL DESC, id DESC LIMIT 1"
         )
-        .scalar::<String>()
+        .select_one()
         .await?
+        {
+            Some(row) => (row.try_get("context")?, row.try_get("latest")?),
+            None => (None, None),
+        }
     };
     let _permit = rooms.reserve()?;
     let id = db::query!("UPDATE guest_room SET turns=turns+1 WHERE turns<30 RETURNING turns")
         .scalar::<i64>()
         .await?
         .or_abort(429)?;
+    let context = assistant::Context {
+        previous,
+        topic,
+        explicit: input.reply_to.is_some(),
+        ..Default::default()
+    };
     let reply = if let Some(action) = callback {
-        Box::pin(assistant::answer(scope, id, action, previous, None)).await?
+        Box::pin(assistant::answer(scope, id, action, context)).await?
     } else {
         let words = if let Some(pcm) = audio {
             let transcript = intake::voice_note(&pcm).await.ok().or_abort(502)?;
@@ -139,36 +152,25 @@ pub async fn store(session: Session, Valid(input): Valid<Message>) -> Result<Jso
         } else {
             None
         };
-        // A brief calendar detour must not replace the last price preview or extend its expiry.
-        if previous.is_some()
-            && input.reply_to.is_none()
-            && image.is_none()
-            && intake::conversation::date_follow_up(&question, crate::household::amsterdam_now()?.date())
-            && db::query!(
-                "SELECT json_extract(body,'$.calendar') FROM guest_chat WHERE expires>{now} ORDER BY id DESC LIMIT 1"
-            )
-            .scalar::<bool>()
-            .await?
-                == Some(true)
-        {
-            previous = None;
-        }
-        Box::pin(assistant::web(scope, id, (question.clone(), words, image), previous))
+        Box::pin(assistant::web(scope, id, (question.clone(), words, image), context))
             .await
             .ok()
             .or_abort(503)?
     };
     let names = scope.names().await?;
+    let topic = reply.topic()?;
     let turn = json!({
         "id":id, "kind":kind, "question":question, "author":names.actor(scope.actor_id,[1,2]),
         "slot": if scope.actor_id==1 {"a"} else {"b"}, "at":now, "replyTo":input.reply_to,
-        "text":reply.text, "buttons":reply.buttons, "calendar":reply.calendar,
+        "text":reply.text, "buttons":reply.buttons, "calendar":reply.is_calendar(),
         "chart":reply.chart.map(|png| STANDARD.encode(png))
     });
     let body = turn.to_string();
     let expires = now + 900;
-    db::query!("INSERT INTO guest_chat(id,body,context,expires) VALUES({id},{body},{reply.context},{expires})")
-        .insert()
-        .await?;
+    db::query!(
+        "INSERT INTO guest_chat(id,body,context,topic,expires) VALUES({id},{body},{reply.context},{topic},{expires})"
+    )
+    .insert()
+    .await?;
     Ok(Json(turn))
 }

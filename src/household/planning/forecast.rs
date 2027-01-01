@@ -51,6 +51,8 @@ pub struct Purchase {
     pub headroom: Option<i64>,
     pub maximum: Option<i64>,
     pub fits: Option<bool>,
+    #[serde(skip)]
+    pub(crate) at_risk: bool,
     pub message: String,
 }
 
@@ -190,7 +192,7 @@ impl Forecast {
         }
     }
 
-    fn on_time(&self, before: &Self, trip: i64) -> bool {
+    pub(super) fn on_time(&self, before: &Self, trip: i64) -> bool {
         self.blocked.is_none()
             && self.missing.is_none()
             && before.goals.iter().all(|goal| {
@@ -510,6 +512,7 @@ pub fn purchase(state: &Snapshot, amount: i64) -> Check<Purchase> {
         headroom,
         maximum: maximum.filter(|_| fits.is_some() && current.blocked.is_none()),
         fits,
+        at_risk: current.warning.is_some(),
         message,
     })
 }

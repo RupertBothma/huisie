@@ -1,23 +1,49 @@
 //! Group discussions can preview plans. Saving an idea or option requires an explicit action.
+mod context;
+mod follow;
 mod replies;
 mod timeline;
+pub(in crate::household) mod watch;
 
 use super::super::{
     calendar, home,
-    intake::{self, Field, Intent},
+    intake::{
+        self,
+        conversation::{Follow, Help, Language, Lookup, Prompt},
+    },
+    language::say,
     telegram::Input,
 };
 use super::{
     chat::{Ask, Inquiry, Question},
     *,
 };
+use follow::*;
 use laravel::{Result, crypt};
 use replies::*;
 use serde_json::{Value, json};
 
 const BOARD: &str = "Open the private board to record or approve changes. Nothing was changed.";
 const EXPIRED: &str = "That preview expired. Resume a saved option or start a new question.";
-const CLARIFY: &str = "One detail needed · Which one should I check first? Reply with a purchase, an idea or a trip.";
+fn clarification(lang: Language) -> &'static str {
+    lang.pick(
+        "Which purchase, goal or trip should I check?",
+        "Welke aankoop, welk doel of welke reis zal ik checken?",
+        "Watter aankoop, doelwit of reis moet ek nagaan?",
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Aside {
+    Calendar,
+    Slot {
+        date: String,
+        start: String,
+        end: Option<String>,
+    },
+    Bill(String),
+    Retry,
+}
 
 pub(crate) struct Answer {
     pub text: String,
@@ -25,7 +51,10 @@ pub(crate) struct Answer {
     pub buttons: Vec<Vec<Value>>,
     pub context: Option<String>,
     pub ask: bool,
-    pub calendar: bool,
+    pub aside: Option<Aside>,
+    pub dismissed: bool,
+    pub language: Language,
+    useful_warning: bool,
 }
 
 fn plain(text: impl Into<String>) -> Answer {
@@ -35,7 +64,10 @@ fn plain(text: impl Into<String>) -> Answer {
         buttons: vec![],
         context: None,
         ask: false,
-        calendar: false,
+        aside: None,
+        dismissed: false,
+        language: Language::English,
+        useful_warning: false,
     }
 }
 
@@ -43,13 +75,35 @@ fn button(label: &str, action: &str) -> Value {
     json!({"text":label,"callback_data":format!("h:{action}")})
 }
 
-fn link(label: &str, target: &str) -> Value {
+pub(in crate::household) fn link(label: &str, target: &str) -> Value {
     json!({"text":label,"url":format!("{}{target}",laravel::url::to("/plan"))})
 }
 
 impl Answer {
+    fn limit_text(&mut self) {
+        if self.text.encode_utf16().count() > 3900 {
+            self.text = format!(
+                "{}…\n{}",
+                self.text.chars().take(1850).collect::<String>(),
+                self.language.pick(
+                    "Open the board for details.",
+                    "Bekijk de details op het bord.",
+                    "Sien die besonderhede op die bord."
+                )
+            );
+        }
+    }
+
+    pub(crate) fn topic(&self) -> Result<Option<String>> {
+        self.aside.as_ref().map(crypt::encrypt).transpose()
+    }
+
+    pub(crate) fn is_calendar(&self) -> bool {
+        matches!(self.aside, Some(Aside::Calendar | Aside::Slot { .. }))
+    }
+
     fn calendar(mut self) -> Self {
-        self.calendar = true;
+        self.aside = Some(Aside::Calendar);
         self
     }
 
@@ -61,7 +115,8 @@ impl Answer {
     }
 
     fn remember(mut self, mut discussion: Discussion) -> Result<Self> {
-        self.ask = discussion.prompt != Prompt::None && discussion.choices.is_empty();
+        self.language = discussion.language;
+        self.ask = !matches!(discussion.prompt, Prompt::None | Prompt::Destination) && discussion.choices.is_empty();
         if self.ask {
             self.buttons.clear();
         }
@@ -76,26 +131,53 @@ impl Answer {
     }
 }
 
-#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
-enum Prompt {
-    #[default]
-    None,
-    Idea,
-    Purchase(String),
-    Total,
-    Deposit,
-    DepositBy,
-    Deadline,
-    Start,
-    End,
+#[derive(Serialize, Deserialize)]
+struct Pair {
+    first: i64,
+    second: i64,
+    first_name: Option<String>,
+    second_name: Option<String>,
+    each: bool,
+}
+
+impl Pair {
+    fn per_person(unit: i64) -> Self {
+        Self {
+            first: unit,
+            second: unit,
+            first_name: None,
+            second_name: None,
+            each: true,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Discussion {
+    #[serde(default)]
+    language: Language,
+    #[serde(default)]
+    reference: i64,
+    #[serde(default)]
+    paused: Option<i64>,
+    #[serde(default)]
+    slot: Option<watch::Slot>,
+    #[serde(default)]
+    other: Option<(String, i64)>,
+    #[serde(default)]
+    pending_edit: Option<(Question, bool)>,
+    #[serde(default)]
+    pair: Option<Pair>,
     current: Option<Inquiry>,
     earlier: Option<Inquiry>,
     earlier_saved: bool,
+    #[serde(default)]
+    selected_earlier: bool,
+    #[serde(default)]
+    earlier_id: Option<i64>,
     prompt: Prompt,
+    #[serde(default)]
+    pending: Vec<Prompt>,
     choices: Vec<i64>,
     alternative: Option<(String, String)>,
     actions: Vec<String>,
@@ -153,23 +235,35 @@ pub(in crate::household) fn retry() -> Answer {
         .row(vec![button("Menu", "menu"), link("Open Huisie", "")])
 }
 
-async fn next() -> Result<Answer> {
-    let message = calendar::next_message().await?;
-    Ok(plain(message["text"].as_str().ok_or_else(unavailable)?)
-        .calendar()
-        .row(vec![button("This week", "week"), button("Next week", "next_week")]))
+fn unavailable_calendar(lang: Language) -> Answer {
+    plain(lang.pick(
+        "I couldn’t reach the family calendar. Please check again before making plans.",
+        "Ik kon de gezinsagenda niet openen. Controleer de datums nog eens voordat je iets afspreekt.",
+        "Ek kon nie die gesinskalender oopmaak nie. Kyk weer voordat julle planne maak.",
+    ))
+    .calendar()
 }
 
-async fn agenda(scope: &Scope, first: &str, last: &str) -> Answer {
+async fn next(lang: Language) -> Answer {
+    let Ok(message) = calendar::next_in(lang).await else {
+        return unavailable_calendar(lang);
+    };
+    let Some(text) = message["text"].as_str() else {
+        return unavailable_calendar(lang);
+    };
+    plain(text).calendar().row(week_buttons(lang))
+}
+
+async fn agenda(scope: &Scope, first: &str, last: &str, lang: Language) -> Answer {
     let (Ok(first), Ok(last)) = (day(first), day(last)) else {
-        return which_dates();
+        return which_dates(lang);
     };
     if last < first {
-        return which_dates();
+        return which_dates(lang);
     }
-    match calendar::agenda(scope, first, last).await {
+    match calendar::agenda(scope, first, last, lang).await {
         Ok(text) => plain(text).calendar(),
-        Err(_) => plain("I couldn’t reach the family calendar. Please check again before making plans."),
+        Err(_) => unavailable_calendar(lang),
     }
 }
 
@@ -202,19 +296,22 @@ fn holiday(args: &str) -> Option<Inquiry> {
     Some(Inquiry::Compare(Edit::Holiday { rule, cushion: None }))
 }
 
-fn plan(state: &Snapshot, mut q: Question, old: Option<Inquiry>) -> Option<Inquiry> {
+fn purchase_only(q: &Question) -> bool {
+    q.deposit.is_none()
+        && q.deposit_by.is_none()
+        && q.deadline.is_none()
+        && q.cushion.is_none()
+        && q.travel_start.is_none()
+        && q.travel_end.is_none()
+}
+
+fn plan(state: &Snapshot, q: Question, old: Option<Inquiry>) -> Option<Inquiry> {
     if q.name.as_ref().is_some_and(|s| !name_ok(s))
         || q.amount.is_some_and(|v| !price(v))
         || q.deposit.is_some_and(|v| !price(v))
         || q.cushion.is_some_and(|v| !money(v))
     {
         return None;
-    }
-    // “Can we afford a holiday?” can be labelled afford even when the model extracted travel dates.
-    if q.ask == Ask::Afford
-        && (q.travel_start.is_some() || q.travel_end.is_some() || q.name.as_deref().is_some_and(intake::trip_label))
-    {
-        q.ask = Ask::Holiday;
     }
     if q.ask == Ask::FollowUp {
         return chat::continued(old?, &q);
@@ -224,9 +321,7 @@ fn plan(state: &Snapshot, mut q: Question, old: Option<Inquiry>) -> Option<Inqui
         .as_ref()
         .and_then(|name| state.cards.iter().find(|c| c.rule.name.eq_ignore_ascii_case(name)));
     match q.ask {
-        Ask::Afford if q.deadline.is_none() && q.deposit.is_none() && q.deposit_by.is_none() && q.cushion.is_none() => {
-            Some(buy(q.amount?, q.name.unwrap_or_else(|| "Purchase".into())))
-        }
+        Ask::Afford if purchase_only(&q) => Some(buy(q.amount?, q.name.unwrap_or_else(|| "Purchase".into()))),
         Ask::Replan => Some(Inquiry::Compare(Edit::Replan)),
         Ask::Order => Some(Inquiry::Compare(chat::reorder(
             state,
@@ -263,6 +358,54 @@ fn trip(inquiry: &Inquiry) -> Option<&Rule> {
 }
 
 impl Discussion {
+    fn reset(&mut self) {
+        *self = Self {
+            language: self.language,
+            ..Default::default()
+        };
+    }
+
+    fn named_trip(&self) -> Option<(String, i64)> {
+        let rule = trip(self.current.as_ref()?)?;
+        (self.reference > 0 && !intake::trip_label(&rule.name)).then(|| (rule.name.clone(), self.reference))
+    }
+
+    async fn other_trip(&self) -> Result<Option<Self>> {
+        let Some((name, reference)) = &self.other else {
+            return Ok(None);
+        };
+        let payload = super::super::alerts::preview_context(&reference.to_string()).await?;
+        let Some(mut other) = payload
+            .as_deref()
+            .and_then(discussion)
+            .filter(|d| d.named_trip().is_some_and(|(found, _)| found == *name))
+        else {
+            return Ok(None);
+        };
+        other.other = self.named_trip();
+        other.language = self.language;
+        Ok(Some(other))
+    }
+
+    async fn choose_trip(mut self, scope: Scope, id: i64, other: bool) -> Result<Answer> {
+        let Some((question, next_week)) = self.pending_edit.take() else {
+            return Ok(plain(EXPIRED));
+        };
+        if other {
+            let Some(chosen) = self.other_trip().await? else {
+                return Ok(plain(EXPIRED));
+            };
+            self = chosen;
+        }
+        self.other = None;
+        self.prompt = Prompt::None;
+        let checks = intake::Checks {
+            next_week,
+            ..Default::default()
+        };
+        respond(scope, id, question, checks, self, "", true).await
+    }
+
     fn resolve_trip(&mut self, q: &mut Question, checks: &intake::Checks, continuing: bool) {
         if let Some(active) = self.current.as_ref().and_then(trip) {
             let same = q
@@ -271,29 +414,58 @@ impl Discussion {
                 .is_none_or(|name| intake::trip_label(name) || name.eq_ignore_ascii_case(&active.name));
             if checks.separate_trip || (q.ask == Ask::FollowUp && !same) {
                 q.ask = Ask::Holiday;
-                *self = Self::default();
+                self.reset();
                 return;
             }
-            // The classifier can return a fresh holiday or purchase for a change to "the trip".
+            // A named correction can be classified as a new holiday, even when only one term changed.
             if same
                 && (q.ask == Ask::Holiday || q.ask == Ask::Afford && (continuing || q.name.is_some()))
-                && (q.amount.is_some() || checks.uncertain.contains(&Field::Amount))
-                && q.deadline.is_none()
-                && q.deposit.is_none()
-                && q.deposit_by.is_none()
-                && q.travel_start.is_none()
-                && q.travel_end.is_none()
+                && (continuing
+                    || q.amount.is_some()
+                    || !checks.missing.is_empty()
+                    || q.deposit.is_some()
+                    || q.deposit_by.is_some()
+                    || q.deadline.is_some()
+                    || q.travel_start.is_some()
+                    || q.travel_end.is_some()
+                    || q.cushion.is_some())
             {
                 q.ask = Ask::FollowUp;
                 return;
             }
         }
+        if let Some(Inquiry::Buy { name, .. }) = &self.current {
+            if q.name.as_ref().is_some_and(|item| !item.eq_ignore_ascii_case(name)) {
+                if q.ask == Ask::FollowUp {
+                    q.ask = Ask::Afford;
+                }
+                self.reset();
+                return;
+            }
+            if q.ask == Ask::Afford && (continuing || q.name.is_some()) {
+                q.ask = Ask::FollowUp;
+                return;
+            }
+        }
         if !continuing {
-            *self = Self::default();
+            self.reset();
         }
     }
 
+    fn switch_options(&mut self) {
+        std::mem::swap(&mut self.current, &mut self.earlier);
+        std::mem::swap(&mut self.saved, &mut self.earlier_id);
+        self.earlier_saved = self.earlier_id.is_some();
+        self.selected_earlier = !self.selected_earlier;
+    }
+
     fn replace(&mut self, next: Inquiry) {
+        self.pair = None;
+        if trip(&next).is_none() {
+            self.other = None;
+            self.pending_edit = None;
+            self.pending.clear();
+        }
         if let Some(old @ Inquiry::Compare(Edit::Holiday { rule, cushion })) = &self.current
             && let Some(changed) = trip(&next)
             && rule.name == changed.name
@@ -304,19 +476,63 @@ impl Discussion {
             }
             self.earlier = Some(old.clone());
             self.earlier_saved = self.saved.is_some();
+            self.earlier_id = self.saved;
+        } else if let (
+            Some(old @ Inquiry::Buy { name, amount, .. }),
+            Inquiry::Buy {
+                name: new,
+                amount: changed,
+                ..
+            },
+        ) = (&self.current, &next)
+            && name == new
+            && amount != changed
+        {
+            self.earlier = Some(old.clone());
+            self.earlier_id = None;
+            self.earlier_saved = false;
         } else if trip(&next).is_none()
             || self.earlier.as_ref().and_then(trip).map(|r| &r.name) != trip(&next).map(|r| &r.name)
         {
             self.earlier = None;
+            self.earlier_id = None;
+            self.earlier_saved = false;
         }
+        self.selected_earlier = false;
         self.current = Some(next);
         self.saved = None;
+    }
+
+    fn other_cost(&self, item: Option<&str>, adding: bool) -> Option<(i64, Option<String>)> {
+        if self.prompt != Prompt::None {
+            return None;
+        }
+        if adding && let Some(Inquiry::Buy { name, amount, .. }) = &self.current {
+            return item
+                .is_none_or(|n| !name.eq_ignore_ascii_case(n))
+                .then(|| (*amount, Some(name.clone())));
+        }
+        let pair = self.pair.as_ref()?;
+        let item = item?;
+        if pair.second_name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(item)) {
+            Some((pair.first, pair.first_name.clone()))
+        } else if pair.first_name.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(item)) {
+            Some((pair.second, pair.second_name.clone()))
+        } else {
+            None
+        }
     }
 
     fn amount(&self, value: i64) -> Option<Inquiry> {
         match (&self.prompt, &self.current) {
             (Prompt::Purchase(name), _) => Some(buy(value, name.clone())),
-            (Prompt::Deposit, Some(Inquiry::Trip { rule, cushion })) => {
+            (Prompt::Cushion, Some(Inquiry::Trip { rule, .. } | Inquiry::Compare(Edit::Holiday { rule, .. }))) => {
+                Some(chat::trip(rule.clone(), Some(value)))
+            }
+            (
+                Prompt::Deposit,
+                Some(Inquiry::Trip { rule, cushion } | Inquiry::Compare(Edit::Holiday { rule, cushion })),
+            ) => {
                 let mut rule = rule.clone();
                 rule.deposit = Some(value);
                 Some(chat::trip(rule, *cushion))
@@ -324,6 +540,17 @@ impl Discussion {
             (_, Some(old)) => chat::price_change(old.clone(), value),
             _ => None,
         }
+    }
+
+    fn try_dates(&mut self) -> Option<()> {
+        let (from, to) = self.alternative.take()?;
+        let Inquiry::Compare(Edit::Holiday { mut rule, cushion }) = self.current.clone()? else {
+            return None;
+        };
+        rule.travel_start = Some(from);
+        rule.travel_end = Some(to);
+        self.replace(chat::trip(rule, cushion));
+        Some(())
     }
 
     fn date(&self, day: &str) -> Option<Inquiry> {
@@ -344,37 +571,54 @@ impl Discussion {
     }
 }
 
-async fn save_idea(scope: Scope, id: i64, entry: Entry) -> Result<Answer> {
+async fn save_idea(scope: Scope, id: i64, entry: Entry, lang: Language, source: Option<Discussion>) -> Result<Answer> {
     let Entry::Idea { name, .. } = &entry else {
         return Ok(plain(BOARD));
     };
     if !name_ok(name) {
-        return prompt("idea");
+        return prompt("idea", lang);
     }
-    let text = format!("Added {name} to Ideas. No money allocated.");
+    let text = say!(
+        lang,
+        "Added {name} to Ideas. No money allocated.",
+        "{name} is als idee bewaard. Geen geld gereserveerd.",
+        "{name} is as ’n idee gestoor. Geen geld toegewys nie."
+    );
     let request = format!("telegram-idea-{id:016}");
     let result = board::write(scope, &request, "", board::Write::Save { entry }).await?;
     if let Some(error) = result["error"].as_str() {
         return Ok(plain(error));
     }
-    Ok(plain(text).row(vec![link("Open idea", &format!("#goal-{}", result["saved"]))]))
+    let goal = result["saved"].as_i64().ok_or_else(unavailable)?;
+    let answer = plain(text).row(vec![link(
+        lang.pick("Open idea", "Bekijk idee", "Sien idee"),
+        &format!("#goal-{goal}"),
+    )]);
+    if let Some(mut d) = source {
+        d.saved = Some(goal);
+        return watch::offer(scope, d, answer).await;
+    }
+    Ok(answer)
 }
 
 async fn save(scope: Scope, message: i64, mut d: Discussion) -> Result<Answer> {
-    let Some(current) = d.current.take() else {
-        return Ok(menu());
+    let lang = d.language;
+    let Some(current) = d.current.clone() else {
+        return Ok(menu(lang));
     };
     let edit = match current {
-        Inquiry::Fact(entry @ Entry::Idea { .. }) => return save_idea(scope, message, entry).await,
+        Inquiry::Fact(entry @ Entry::Idea { .. }) => return save_idea(scope, message, entry, lang, None).await,
         Inquiry::Buy { name, amount, .. } => {
             return save_idea(
                 scope,
                 message,
                 Entry::Idea {
                     name,
-                    task: Some(format!("Check the price of {}", euros(amount))),
+                    task: Some(watch::task(lang, amount)),
                     trip: None,
                 },
+                lang,
+                Some(d),
             )
             .await;
         }
@@ -396,20 +640,23 @@ async fn save(scope: Scope, message: i64, mut d: Discussion) -> Result<Answer> {
     let names = scope.names().await?;
     let partner = names.actor(3 - scope.actor_id, home::PARTNERS);
     let what = if options.len() == 2 {
-        "Both options"
+        lang.pick("Both options saved.", "Beide opties bewaard.", "Albei opsies gestoor.")
     } else {
-        "The option"
+        lang.pick("The option is saved.", "De optie is bewaard.", "Die opsie is gestoor.")
     };
-    let saved = resume(scope, id).await?.ok_or_else(unavailable)?;
-    plain(format!("{what} saved. {partner}, you can resume here or review the latest option together on the board.\nNothing funded. Both approvals are still needed."))
-        .row(vec![button("Resume comparison",&format!("resume{id}")),link("Review together",&format!("#option-{id}"))])
-        .row(vec![link("Open goal",&format!("#goal-{}",result["goal"]))])
+    let mut saved = resume(scope, id).await?.ok_or_else(unavailable)?;
+    saved.language = lang;
+    plain(say!(lang,"{what} {partner}, you can review the latest option together on the board. Nothing funded. Both approvals are still needed.",
+        "{what} {partner}, bekijk de laatste optie samen op het bord. Er is niets gereserveerd. Jullie moeten nog allebei goedkeuren.",
+        "{what} {partner}, kyk saam na die jongste opsie op die bord. Geen geld is toegewys nie. Julle moet albei nog goedkeur."))
+        .row(vec![button(lang.pick("Resume comparison","Verder vergelijken","Vergelyk verder"),&format!("resume{id}")),link(lang.pick("Review together","Samen bekijken","Kyk saam"),&format!("#option-{id}"))])
+        .row(vec![link(lang.pick("Open goal","Doel bekijken","Sien doelwit"),&format!("#goal-{}",result["goal"]))])
         .remember(saved)
 }
 
 async fn resume(scope: Scope, id: i64) -> Result<Option<Discussion>> {
     let rows = db::query!(
-        "SELECT proposed FROM plan_options WHERE chat_id={scope.chat_id} AND id<={id}
+        "SELECT id,proposed FROM plan_options WHERE chat_id={scope.chat_id} AND id<={id}
         AND goal_id=(SELECT goal_id FROM plan_options WHERE id={id} AND chat_id={scope.chat_id} AND json_extract(proposed,'$.kind')='holiday')
         AND json_extract(proposed,'$.kind')='holiday' ORDER BY id DESC LIMIT 2"
     )
@@ -418,32 +665,56 @@ async fn resume(scope: Scope, id: i64) -> Result<Option<Discussion>> {
     let mut choices = vec![];
     for row in rows {
         let edit: Edit = serde_json::from_str(&row.try_get::<String>("proposed")?)?;
-        choices.push(Inquiry::Compare(edit));
+        choices.push((row.try_get::<i64>("id")?, Inquiry::Compare(edit)));
     }
     let mut options = choices.into_iter();
-    Ok(options.next().map(|current| Discussion {
-        current: Some(current),
-        earlier: options.next(),
-        saved: Some(id),
-        ..Default::default()
+    Ok(options.next().map(|(_, current)| {
+        let (earlier_id, earlier) = options.next().unzip();
+        Discussion {
+            current: Some(current),
+            earlier,
+            earlier_id,
+            earlier_saved: earlier_id.is_some(),
+            saved: Some(id),
+            ..Default::default()
+        }
     }))
 }
 
 async fn callback(scope: Scope, id: i64, message: i64, data: &str, old: Option<Discussion>) -> Result<Answer> {
+    let lang = old.as_ref().map(|d| d.language).unwrap_or_default();
     let action = data.strip_prefix("h:").unwrap_or("");
     match action {
-        "menu" => return Ok(menu()),
-        "check" | "idea" | "trip" => return prompt(action),
-        "calendar" => return next().await,
+        "menu" => {
+            return menu(lang).remember(Discussion {
+                language: lang,
+                ..Default::default()
+            });
+        }
+        "check" | "idea" | "trip" => return prompt(action, lang),
+        "calendar" => return Ok(next(lang).await),
         "week" | "next_week" => {
             let (start, end) = calendar::week(amsterdam_now()?.date(), action == "next_week")?;
-            return Ok(agenda(&scope, &start.to_string(), &end.to_string()).await);
+            return Ok(agenda(&scope, &start.to_string(), &end.to_string(), lang).await);
         }
-        "decide" => return decisions(&scope).await,
-        "goals" | "finances" => return overview(&scope, &ledger::read(&scope).await?, action == "finances").await,
+        "decide" => return decisions(&scope, lang).await,
+        "goals" | "finances" => {
+            return overview(&scope, &ledger::read(&scope).await?, action == "finances", lang).await;
+        }
         _ => (),
     }
     let stale = || plain(EXPIRED).row(vec![button("Things to decide", "decide"), button("Menu", "menu")]);
+    if let Some(token) = action.strip_prefix("unwatch:") {
+        return Ok(if super::super::alerts::cancel_idea(token).await? {
+            plain(lang.pick(
+                "Alert off. The idea stays on your board.",
+                "Melding uit. Het idee blijft op het bord.",
+                "Kennisgewing af. Die idee bly op die bord.",
+            ))
+        } else {
+            stale()
+        });
+    }
     let mut d = if let Some(option) = action.strip_prefix("resume").and_then(|v| v.parse::<i64>().ok()) {
         let Some(saved) = resume(scope, option).await? else {
             return Ok(stale());
@@ -455,42 +726,28 @@ async fn callback(scope: Scope, id: i64, message: i64, data: &str, old: Option<D
         };
         d
     };
+    d.language = lang;
     match action {
         "save" => return save(scope, message, d).await,
+        "back" => return d.back(scope, id, Follow::Back, None).await,
+        "watch" | "recheck" => return watch::act(scope, id, d, action).await,
+        "why" if d.pair.is_some() => {
+            let pair = d.pair.ok_or_else(unavailable)?;
+            return together(&ledger::read(&scope).await?, id, pair, d.language, true);
+        }
+        "trip0" | "trip1" if d.prompt == Prompt::Destination => {
+            return d.choose_trip(scope, id, action == "trip1").await;
+        }
         "as_buy" | "as_trip" => {
-            let Some(amount) = d.choices.first().copied() else {
+            if !d.classify_price(action == "as_trip", lang) {
                 return Ok(stale());
-            };
-            d.replace(if action == "as_buy" {
-                buy(amount, "Purchase".into())
-            } else {
-                chat::trip(
-                    Rule {
-                        name: "Holiday".into(),
-                        status: Stage::Active,
-                        fixed: true,
-                        target: Some(amount),
-                        ..Default::default()
-                    },
-                    None,
-                )
-            });
+            }
         }
         "start_date" => {
-            return clarify(
-                d,
-                Prompt::Start,
-                "When does the trip start? Reply with YYYY-MM-DD.",
-                vec![],
-            );
+            return clarify(d, Prompt::Start, ask_for(&Prompt::Start, lang), vec![]);
         }
         "price" => {
-            return clarify(
-                d,
-                Prompt::Total,
-                "What price should I try instead? Reply in euros.",
-                vec![],
-            );
+            return clarify(d, Prompt::Total, ask_for(&Prompt::Total, lang), vec![]);
         }
         "amount0" | "amount1" => {
             let index = usize::from(action == "amount1");
@@ -499,39 +756,49 @@ async fn callback(scope: Scope, id: i64, message: i64, data: &str, old: Option<D
             };
             d.replace(changed);
         }
-        "dates" => {
-            let Some((from, to)) = d.alternative.take() else {
-                return Ok(stale());
-            };
-            let Some(Inquiry::Compare(Edit::Holiday { mut rule, cushion })) = d.current.clone() else {
-                return Ok(stale());
-            };
-            rule.travel_start = Some(from);
-            rule.travel_end = Some(to);
-            d.replace(chat::trip(rule, cushion));
-        }
+        "dates" if d.try_dates().is_none() => return Ok(stale()),
         _ => (),
     }
     let l = ledger::read(&scope).await?;
     render(&scope, &l, id, d, action).await
 }
 
-fn focus(d: &Discussion) -> &'static str {
+fn focus(d: &Discussion, adding: bool) -> &'static str {
     match d.prompt {
         Prompt::Deadline => "The partner is answering when a holiday’s final payment is due. Use follow_up.deadline.",
         Prompt::DepositBy => "The partner is giving the deposit due date. Use follow_up.deposit_by.",
         Prompt::Start => "The partner is giving the first travel date. Use follow_up.travel_start.",
         Prompt::End => "The partner is giving the last travel date. Use follow_up.travel_end.",
+        Prompt::Cushion => "They are clarifying the monthly cushion. Use follow_up.cushion.",
         Prompt::Deposit => "The partner is giving the required deposit in euros. Use follow_up.deposit.",
-        Prompt::Idea => "The partner is naming an unfunded idea. Use goal.",
-        Prompt::Purchase(_) => "The partner is checking a purchase price. Use afford.",
+        Prompt::Idea => "The partner is naming an unfunded idea. Use idea.",
+        Prompt::Purchase(_) => "A purchase price is missing. A new trip still uses holiday with the destination name.",
+        Prompt::Paid => "The partner is clarifying the amount paid. Use follow_up.amount.",
+        _ if let Some(pair) = &d.pair => {
+            if pair.each {
+                "The price per person and count of two are known. A safe price each is follow.action=per_person_limit."
+            } else {
+                "Two purchases and their prices are known. Checking both together (including before payday) is follow.action=both. Only a new price needs follow_up with the named item."
+            }
+        }
+        _ if matches!(d.current, Some(Inquiry::Fact(Entry::Idea { .. }))) => {
+            "An unfunded idea is awaiting a tap to save."
+        }
+        _ if d.current.as_ref().and_then(trip).is_some() && d.earlier.as_ref().and_then(trip).is_some() => {
+            "There is an active trip with two alternative quotes. Which one preserves another goal or its timing? \
+             Use follow.action=protect_dates to pick one. Only use compare for a side-by-side comparison. \
+             For availability or conflicts of the selected option use follow.action=check_clash."
+        }
         _ if d.current.as_ref().and_then(trip).is_some() => {
-            "There is an active trip. A new total for it, even a price alone or asking its effect on savings, \
-             is follow_up with only the stated changes. Leave name null for 'the trip'. A destination and a price \
-             mean holiday with that place as name, even without the word trip. Use afford for a different purchase."
+            "There is an active trip. If the price goes up or down use plan.question.ask=follow_up with just the new amount in cents. Leave name null for 'the trip'. \
+             A new destination means holiday. A conflict check for this trip is follow.action=check_clash."
+        }
+        _ if adding && matches!(d.current, Some(Inquiry::Buy { .. })) => {
+            "One purchase already has a verified price. To add a purchase use together, first=null, second=the quoted amount span and name=the new item."
         }
         _ if matches!(d.current, Some(Inquiry::Buy { .. })) => {
-            "We are checking a purchase price. Use follow_up for a price change."
+            "One purchase is priced. Its maximum safe price is follow.action=price_limit. Another item in addition \
+             is together. A unit price for two people is for_two. A replacement total is plan with ask=follow_up."
         }
         _ => "",
     }
@@ -552,13 +819,23 @@ fn next_week(q: &mut Question, d: &Discussion) -> Option<()> {
     Some(())
 }
 
-pub(crate) async fn answer(
-    scope: Scope,
-    id: i64,
-    input: Input,
-    previous: Option<String>,
-    saved: Option<i64>,
-) -> Result<Answer> {
+#[derive(Default)]
+pub(crate) struct Context {
+    pub previous: Option<String>,
+    pub saved: Option<i64>,
+    pub quote: Option<(i64, Input)>,
+    pub topic: Option<String>,
+    pub explicit: bool,
+}
+
+pub(crate) async fn answer(scope: Scope, id: i64, input: Input, context: Context) -> Result<Answer> {
+    let Context {
+        previous,
+        saved,
+        quote,
+        topic,
+        explicit,
+    } = context;
     if !home::agent() || !scope.is_current().await? {
         return Err(unavailable());
     }
@@ -570,17 +847,32 @@ pub(crate) async fn answer(
         return Box::pin(callback(scope, id, message_id, &data, old)).await;
     }
     let mut d = old.unwrap_or_default();
+    if explicit && d.prompt != Prompt::Destination {
+        d.other = None;
+    }
+    if let Some((actor, quoted)) = quote {
+        let quoted = intake::read(quoted).await?;
+        let latest = intake::read(input).await?;
+        return addressed(scope, id, vec![(actor, quoted), (scope.actor_id, latest)], d, None).await;
+    }
+    let lang = d.language;
     let mut trial = None;
     let input = match input {
         Input::Command { text, reply_to } => {
             let (cmd, args) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
             let args = args.trim();
             match cmd {
-                "/start" | "/help" => return Ok(menu()),
-                "/calendar" | "/next" => return next().await,
-                "/decide" => return decisions(&scope).await,
+                "/start" => {
+                    return menu(lang).remember(Discussion {
+                        language: lang,
+                        ..Default::default()
+                    });
+                }
+                "/help" => return Ok(menu(lang)),
+                "/calendar" | "/next" => return Ok(next(lang).await),
+                "/decide" => return decisions(&scope, lang).await,
                 "/goals" | "/finances" => {
-                    return overview(&scope, &ledger::read(&scope).await?, cmd == "/finances").await;
+                    return overview(&scope, &ledger::read(&scope).await?, cmd == "/finances", lang).await;
                 }
                 "/idea" => {
                     return save_idea(
@@ -591,31 +883,35 @@ pub(crate) async fn answer(
                             task: None,
                             trip: None,
                         },
+                        lang,
+                        None,
                     )
                     .await;
                 }
                 "/dates" => {
                     let days: Vec<_> = args.split_whitespace().collect();
                     return Ok(match days.as_slice() {
-                        [day] => agenda(&scope, day, day).await,
-                        [first, last] => agenda(&scope, first, last).await,
+                        [day] => agenda(&scope, day, day, lang).await,
+                        [first, last] => agenda(&scope, first, last, lang).await,
                         _ => plain("Use /dates followed by one or two YYYY-MM-DD dates."),
                     });
                 }
                 "/afford" => {
+                    d.switch_task(false);
                     let Some(v) = intake::parse_euros(args).filter(|v| price(*v)) else {
-                        return prompt("check");
+                        return prompt("check", lang);
                     };
                     trial = Some(buy(v, "Purchase".into()));
                 }
                 "/holiday" => {
+                    d.switch_task(true);
                     trial = holiday(args);
                     if trial.is_none() {
-                        return prompt("trip");
+                        return prompt("trip", lang);
                     }
                 }
                 "/ask" if !args.is_empty() => (),
-                _ => return Ok(menu()),
+                _ => return Ok(menu(lang)),
             }
             Input::Text {
                 text: args.into(),
@@ -627,21 +923,43 @@ pub(crate) async fn answer(
     if trial.is_none()
         && let Input::Text { text, .. } = &input
     {
-        if d.prompt == Prompt::Idea {
-            return idea(text.clone(), None).await;
+        if d.prompt == Prompt::Idea && intake::conversation::short_follow_up(text).is_none() {
+            return idea(text.clone(), lang).await;
         }
         if let Some(value) = intake::parse_euros(text).filter(|v| price(*v)) {
+            if d.other.is_some() && matches!(d.prompt, Prompt::None | Prompt::Destination) {
+                return respond(
+                    scope,
+                    id,
+                    chat::new_price(value),
+                    intake::Checks::default(),
+                    d,
+                    "",
+                    true,
+                )
+                .await;
+            }
             trial = d.amount(value);
             if trial.is_none() {
-                return plain(format!("Should I check {} as a purchase or as a trip?", euros(value)))
-                    .row(vec![
-                        button("Check purchase", "as_buy"),
-                        button("Plan a trip", "as_trip"),
-                    ])
-                    .remember(Discussion {
-                        choices: vec![value],
-                        ..Default::default()
-                    });
+                let amount = lang.amount(value);
+                return plain(say!(
+                    lang,
+                    "Should I check {amount} as a purchase or as a trip?",
+                    "Is {amount} voor een aankoop of een reis?",
+                    "Is {amount} vir ’n aankoop of ’n reis?"
+                ))
+                .row(vec![
+                    button(
+                        lang.pick("Check purchase", "Aankoop checken", "Gaan aankoop na"),
+                        "as_buy",
+                    ),
+                    button(lang.pick("Plan a trip", "Reis plannen", "Beplan ’n reis"), "as_trip"),
+                ])
+                .remember(Discussion {
+                    language: lang,
+                    choices: vec![value],
+                    ..Default::default()
+                });
             }
         } else if valid_date(text) {
             trial = d.date(text);
@@ -651,7 +969,8 @@ pub(crate) async fn answer(
         d.replace(inquiry);
         return render(&scope, &ledger::read(&scope).await?, id, d, "").await;
     }
-    interpret(scope, id, input, d).await
+    let evidence = intake::read(input).await?;
+    addressed(scope, id, vec![(scope.actor_id, evidence)], d, topic).await
 }
 
 pub(in crate::household) async fn participate(
@@ -660,6 +979,7 @@ pub(in crate::household) async fn participate(
     messages: Vec<(i64, Input)>,
     previous: Option<String>,
     recent: bool,
+    topic: Option<String>,
 ) -> Result<Option<Answer>> {
     if !home::agent() || !scope.is_current().await? {
         return Ok(None);
@@ -668,17 +988,19 @@ pub(in crate::household) async fn participate(
     for (actor, input) in messages {
         evidence.push((actor, intake::read(input).await?));
     }
-    conversation(scope, id, evidence, previous, recent).await
+    let d = previous.as_deref().and_then(discussion).unwrap_or_default();
+    conversation(scope, id, evidence, d, false, recent, topic).await
 }
 
-pub(crate) async fn web(scope: Scope, id: i64, evidence: intake::Evidence, previous: Option<String>) -> Result<Answer> {
+pub(crate) async fn web(scope: Scope, id: i64, evidence: intake::Evidence, context: Context) -> Result<Answer> {
     let text = &evidence.0;
     if evidence.1.is_none() && evidence.2.is_none() {
         let command = text.starts_with('/');
         if command
             || intake::parse_euros(text).is_some()
             || valid_date(text)
-            || previous
+            || context
+                .previous
                 .as_deref()
                 .and_then(discussion)
                 .is_some_and(|d| d.prompt == Prompt::Idea)
@@ -694,253 +1016,597 @@ pub(crate) async fn web(scope: Scope, id: i64, evidence: intake::Evidence, previ
                     reply_to: 0,
                 }
             };
-            return Box::pin(answer(scope, id, input, previous, None)).await;
+            return Box::pin(answer(scope, id, input, context)).await;
         }
     }
-    let voice = evidence.1.is_some();
-    let photo = evidence.2.is_some();
-    let reply = Box::pin(conversation(
-        scope,
-        id,
-        vec![(scope.actor_id, evidence)],
-        previous,
-        false,
-    ))
-    .await?;
-    Ok(reply.unwrap_or_else(|| {
+    let mut d = context.previous.as_deref().and_then(discussion).unwrap_or_default();
+    if context.explicit && d.prompt != Prompt::Destination {
+        d.other = None;
+    }
+    addressed(scope, id, vec![(scope.actor_id, evidence)], d, context.topic).await
+}
+
+async fn addressed(
+    scope: Scope,
+    id: i64,
+    messages: Vec<(i64, intake::Evidence)>,
+    d: Discussion,
+    topic: Option<String>,
+) -> Result<Answer> {
+    let lang = d.language;
+    let photo = messages.iter().any(|(_, (_, _, image))| image.is_some());
+    let voice = messages.iter().any(|(_, (_, words, _))| words.is_some());
+    let answer = Box::pin(conversation(scope, id, messages, d, true, false, topic)).await?;
+    Ok(answer.unwrap_or_else(|| {
         plain(if photo {
-            "I couldn’t pick out a single price. What total in euros should I check?"
+            lang.pick(
+                "I couldn’t pick out a single price. What total in euros should I check?",
+                "Ik zie geen duidelijke totaalprijs. Welk bedrag in euro’s zal ik checken?",
+                "Ek kan nie die totaal uitmaak nie. Watter bedrag in euro moet ek nagaan?",
+            )
         } else if voice {
-            "I got your voice note, but I’m not sure what to check. Could you say the date, amount or goal you have in mind?"
+            lang.pick(
+                "I got your voice note. Which date, amount or goal should I check?",
+                "Ik heb je spraakbericht ontvangen. Welke datum, welk bedrag of welk doel zal ik checken?",
+                "Ek het jou stemboodskap gekry. Watter datum, bedrag of doel moet ek nagaan?",
+            )
         } else {
-            "I’m not sure what you mean yet. What date, amount or goal should we look at?"
+            lang.pick(
+                "What date, amount or goal should we look at?",
+                "Welke datum, welk bedrag of welk doel zullen we bekijken?",
+                "Na watter datum, bedrag of doel moet ons kyk?",
+            )
         })
     }))
+}
+
+async fn outing(
+    scope: Scope,
+    id: i64,
+    request: intake::conversation::Outing,
+    paused: Option<i64>,
+    aside: Option<Aside>,
+    lang: Language,
+) -> Result<Answer> {
+    let intake::conversation::Outing {
+        day,
+        mut start,
+        mut end,
+        same_time,
+        name,
+        price: cost,
+        per_person,
+        checks,
+    } = request;
+    use intake::Field;
+    if same_time
+        && let Some(Aside::Slot {
+            start: previous,
+            end: until,
+            ..
+        }) = aside
+    {
+        start = Some(previous);
+        end = until;
+    }
+    let mut slot = None;
+    let mut answer = if checks.uncertain.contains(&Field::Date) {
+        which_dates(lang)
+    } else if checks
+        .uncertain
+        .iter()
+        .any(|f| matches!(f, Field::Time | Field::EndTime))
+    {
+        chat_reply(intake::conversation::Topic::WhichTime, false, lang)
+    } else if let Some(hour) = &start {
+        match calendar::check_time(&scope, &day, hour, end.as_deref(), lang).await {
+            Ok((text, free)) => {
+                if let Some(until) = &end {
+                    slot = Some(watch::Slot {
+                        day: day.clone(),
+                        from: hour.clone(),
+                        until: until.clone(),
+                        free,
+                    });
+                }
+                let mut answer = plain(text);
+                answer.aside = Some(Aside::Slot {
+                    date: day,
+                    start: hour.clone(),
+                    end,
+                });
+                answer
+            }
+            Err(_) => unavailable_calendar(lang),
+        }
+    } else {
+        agenda(&scope, &day, &day, lang).await
+    };
+    let unsure = checks
+        .uncertain
+        .iter()
+        .any(|f| matches!(f, Field::Amount | Field::Currency));
+    if cost.is_some() || unsure {
+        let name = name
+            .filter(|s| name_ok(s))
+            .unwrap_or_else(|| lang.pick("Outing", "Uitje", "Uitstappie").into());
+        let mut d = Discussion {
+            language: lang,
+            paused,
+            slot,
+            ..Default::default()
+        };
+        let value = cost
+            .and_then(|s| intake::parse_euros(&s.text))
+            .filter(|v| price(*v) && !unsure);
+        if let Some(value) = value {
+            if per_person {
+                let mut both = together(&ledger::read(&scope).await?, id, Pair::per_person(value), lang, false)?;
+                both.text = format!("{}\n{}", answer.text, both.text);
+                both.aside = answer.aside;
+                return Ok(both);
+            }
+            d.replace(buy(value, name));
+            let mut check = render(&scope, &ledger::read(&scope).await?, id, d, "").await?;
+            check.text = format!(
+                "{}\n{} {}",
+                answer.text,
+                lang.pick(
+                    "If that’s the total paid today,",
+                    "Als dit het totaal is dat jullie vandaag betalen,",
+                    "As dit die totaal is wat julle vandag betaal,"
+                ),
+                check.text
+            );
+            check.aside = answer.aside;
+            answer = check;
+        } else if !checks
+            .uncertain
+            .iter()
+            .any(|f| matches!(f, Field::Date | Field::Time | Field::EndTime))
+        {
+            d.reference = id;
+            let mut question = clarify(d, Prompt::Purchase(name), ask_for(&Prompt::Total, lang), vec![])?;
+            question.text = format!("{} {}", answer.text, question.text);
+            question.aside = answer.aside;
+            answer = question;
+        }
+    }
+    Ok(answer)
+}
+
+fn resolve_reference(request: Help, reference: Option<&str>, d: &Discussion, aside: Option<&Aside>) -> Help {
+    use intake::conversation::Topic;
+    let Some(text) = reference else { return request };
+    let unpriced = match &request {
+        Help::Plan { question, checks }
+            if question.amount.is_none()
+                && (question.name.is_none() || question.ask == Ask::Summary)
+                && purchase_only(question)
+                && checks.uncertain.is_empty()
+                && checks.missing.is_empty() =>
+        {
+            Some(question.ask)
+        }
+        _ => None,
+    };
+    let mentions = |term: &&str| intake::locate(text, term).is_some();
+    if matches!(aside, Some(Aside::Bill(_)))
+        && (matches!(
+            request,
+            Help::Lookup { topic: Lookup::Bills } | Help::Follow { action: Follow::Why }
+        ) || matches!(unpriced, Some(Ask::Summary | Ask::FollowUp)))
+        && ["forecast", "prognose", "voorspelling"].iter().any(mentions)
+        && ["it", "that", "die", "dit", "dat"].iter().any(mentions)
+    {
+        return Help::Bill { name: None };
+    }
+    if unpriced == Some(Ask::Summary) {
+        return Help::Lookup { topic: Lookup::Goals };
+    }
+    if let Some(pair) = &d.pair
+        && let Some(action) = intake::conversation::pair_reference(text, pair.each)
+        && (matches!(
+            request,
+            Help::Lookup {
+                topic: Lookup::SpendingRoom | Lookup::Payday
+            } | Help::Chat {
+                topic: Topic::WhichPrices | Topic::FinalTotal
+            } | Help::Follow {
+                action: Follow::PriceLimit
+            }
+        ) || matches!(unpriced, Some(Ask::Afford | Ask::FollowUp)))
+    {
+        return Help::Follow { action };
+    }
+    request
 }
 
 async fn conversation(
     scope: Scope,
     id: i64,
     messages: Vec<(i64, intake::Evidence)>,
-    previous: Option<String>,
+    mut d: Discussion,
+    addressed: bool,
     recent: bool,
+    topic: Option<String>,
 ) -> Result<Option<Answer>> {
-    use intake::conversation::Help;
-    let voice = matches!(messages.as_slice(), [(_, (_, Some(_), _))]);
-    let d = previous.as_deref().and_then(discussion).unwrap_or_default();
-    let Some(reading) = intake::conversation::listen(messages, focus(&d), recent).await? else {
-        return Ok(None);
+    if d.prompt == Prompt::Destination
+        && let [(_, (text, None, None))] = messages.as_slice()
+        && let (Some((first, _)), Some((second, _))) = (d.named_trip(), &d.other)
+        && (first.eq_ignore_ascii_case(text.trim()) || second.eq_ignore_ascii_case(text.trim()))
+    {
+        let use_second = second.eq_ignore_ascii_case(text.trim());
+        return d.choose_trip(scope, id, use_second).await.map(Some);
+    }
+    let voice = matches!(messages.last(), Some((_, (_, Some(_), _))));
+    let aside: Option<Aside> = topic.as_deref().and_then(|value| crypt::decrypt(value).ok());
+    let clear = messages
+        .last()
+        .and_then(|(_, message)| intake::conversation::clear_reference(message));
+    let reference = clear.filter(|_| messages.len() == 1).map(str::to_lowercase);
+    let adding = messages.last().is_some_and(|(_, (text, _, _))| {
+        let lower = text.to_lowercase();
+        let mut words = lower.split_whitespace().map(|w| w.trim_matches([',', '.', '?', '!']));
+        words.clone().any(|w| matches!(w, "also" | "ook" | "plus"))
+            && !words.any(|w| {
+                matches!(
+                    w,
+                    "instead" | "actually" | "correction" | "eerder" | "eigenlijk" | "eintlik"
+                )
+            })
+    });
+    if let Some(text) = clear
+        && (addressed && messages.len() == 1 || !addressed && (d.paused.is_some() || d.other.is_some()))
+        && let Some((language, name)) = context::return_to(text)
+    {
+        d.language = language;
+        let answer = d.back(scope, id, Follow::Back, Some(&name)).await?;
+        return Ok((addressed || answer.context.is_some()).then_some(answer));
+    }
+    if let Some(text) = &reference
+        && d.answer_price_kind(text)
+    {
+        return render(&scope, &ledger::read(&scope).await?, id, d, "").await.map(Some);
+    }
+    let Some(reading) =
+        intake::conversation::listen(messages, focus(&d, adding), recent, addressed, aside.as_ref()).await?
+    else {
+        return Ok(if addressed {
+            d.repair(matches!(aside, Some(Aside::Retry)))
+        } else {
+            None
+        });
     };
-    let response = match reading.request {
-        Help::SpendingRoom {} => overview(&scope, &ledger::read(&scope).await?, true).await?,
-        Help::NextEvent {} => next().await?,
-        Help::Dates { first, last, .. } => agenda(&scope, &first, last.as_ref().unwrap_or(&first)).await,
-        Help::Chat { topic } => chat_reply(topic, voice),
-        Help::Idea { name } if name_ok(&name) => idea(name, None).await?,
-        Help::Idea { .. } => return Ok(None),
-        Help::Plan { question, checks } => {
-            let view = if reading.photo { "photo" } else { "" };
-            respond(
-                scope,
-                id,
-                Intent::Plan { question, checks },
-                d,
-                view,
-                reading.continuing,
-            )
-            .await?
+    let lang = reading.language.unwrap_or(d.language);
+    d.language = lang;
+    let mut also = reading.also;
+    let request = resolve_reference(reading.request, reference.as_deref(), &d, aside.as_ref());
+    let mut response = match request {
+        Help::Lookup { topic: Lookup::Goals } if let Some(text) = &reference => {
+            also = also.filter(|topic| *topic != Lookup::Goals);
+            goal_summary(&scope, id, text, d).await?
         }
-    };
-    Ok((!matches!(response.text.as_str(), BOARD | CLARIFY)).then_some(response))
-}
-
-async fn interpret(scope: Scope, id: i64, input: Input, d: Discussion) -> Result<Answer> {
-    let view = if matches!(input, Input::Photo { .. }) {
-        "photo"
-    } else {
-        ""
-    };
-    let intent = {
-        let today = amsterdam_now()?.date().to_string();
-        let mut list = match Box::pin(intake::extract_requests(input, &today, false, focus(&d))).await {
-            Ok(list) => list,
-            Err(_) if view == "photo" => {
-                return clarify(
-                    d,
-                    Prompt::Total,
-                    "I couldn’t read that quote. What is the full total in euros?",
-                    vec![],
-                );
+        Help::Lookup { topic } => {
+            if also == Some(topic) {
+                also = None;
             }
-            Err(_) => return retry().remember(d),
-        };
-        if list.len() != 1 {
-            return plain(CLARIFY).row(vec![button("Menu", "menu")]).remember(d);
+            lookup(&scope, topic, None, lang).await?
         }
-        list.pop().ok_or_else(unavailable)?
+        Help::Dates { first, last, .. } => agenda(&scope, &first, last.as_ref().unwrap_or(&first), lang).await,
+        Help::Chat { topic } => chat_reply(topic, voice, lang),
+        Help::Bill { name } => {
+            if also == Some(Lookup::Bills)
+                && reference.as_deref().is_some_and(|s| {
+                    !["bills", "total", "totaal", "rekeningen", "rekeninge"]
+                        .iter()
+                        .any(|term| intake::locate(s, term).is_some())
+                })
+            {
+                also = None;
+            }
+            let name = name.or(match aside {
+                Some(Aside::Bill(bill)) => Some(bill),
+                _ => None,
+            });
+            lookup(&scope, Lookup::Bills, Some(name.as_deref().unwrap_or_default()), lang).await?
+        }
+        Help::Outing(request) => {
+            if request.price.is_some() && also == Some(Lookup::SpendingRoom) {
+                also = None;
+            }
+            outing(scope, id, request, d.pause_for(false), aside, lang).await?
+        }
+        Help::ForTwo { unit } => {
+            let value = match (unit, d.current) {
+                (Some(span), _) => intake::parse_euros(&span.text).ok_or_else(unavailable)?,
+                (
+                    None,
+                    Some(Inquiry::Buy {
+                        amount,
+                        reservation: None,
+                        ..
+                    }),
+                ) if d.prompt == Prompt::None => amount,
+                _ => return Ok(addressed.then(|| chat_reply(intake::conversation::Topic::FinalTotal, voice, lang))),
+            };
+            together(&ledger::read(&scope).await?, id, Pair::per_person(value), lang, false)?
+        }
+        Help::Together { first, second, name } => {
+            let a = match first {
+                Some(span) => intake::parse_euros(&span.text).map(|amount| (amount, None)),
+                None => d.other_cost(name.as_deref(), adding),
+            };
+            let b = intake::parse_euros(&second.text);
+            let Some(((a, first_name), b)) = a.zip(b) else {
+                return Ok(Some(chat_reply(intake::conversation::Topic::WhichPrices, voice, lang)));
+            };
+            together(
+                &ledger::read(&scope).await?,
+                id,
+                Pair {
+                    first: a,
+                    second: b,
+                    first_name,
+                    second_name: name.filter(|s| name_ok(s)),
+                    each: false,
+                },
+                lang,
+                false,
+            )?
+        }
+        Help::Idea { name } if name_ok(&name) => {
+            let mut idea = idea(name, lang).await?;
+            idea.useful_warning = true;
+            idea
+        }
+        Help::Idea { .. } => return Ok(None),
+        Help::Follow { action } => {
+            if matches!(action, Follow::PerPersonLimit | Follow::PriceLimit | Follow::Both)
+                && also == Some(Lookup::SpendingRoom)
+            {
+                also = None;
+            }
+            follow(scope, id, d, action).await?
+        }
+        Help::Plan { question, checks }
+            if (adding || reading.continuing)
+                && matches!(question.ask, Ask::Afford | Ask::FollowUp)
+                && checks.missing.is_empty()
+                && !reading.photo
+                && !reading.suggest
+                && question.name.as_deref().is_some_and(name_ok)
+                && purchase_only(&question)
+                && let Some((first, first_name)) = d.other_cost(question.name.as_deref(), adding)
+                && let Some(second) = question.amount.filter(|v| price(*v)) =>
+        {
+            let pair = Pair {
+                first,
+                second,
+                first_name,
+                second_name: question.name,
+                each: false,
+            };
+            together(&ledger::read(&scope).await?, id, pair, lang, false)?
+        }
+        Help::Plan { question, checks } => {
+            let view = if reading.suggest {
+                "suggest"
+            } else if reading.photo {
+                "photo"
+            } else {
+                ""
+            };
+            respond(scope, id, question, checks, d, view, reading.continuing).await?
+        }
     };
-    respond(scope, id, intent, d, view, true).await
+    response.language = lang;
+    if !addressed
+        && (reading.suggest && !response.useful_warning
+            || response.text == clarification(lang)
+            || response.text == BOARD)
+    {
+        return Ok(None);
+    }
+    if let Some(other) = also
+        && !response.dismissed
+    {
+        let extra = lookup(&scope, other, None, lang).await?;
+        response.aside = extra.aside.or(response.aside);
+        response.text.push_str("\n\n");
+        response.text.push_str(&extra.text);
+        if !response.ask {
+            for row in extra.buttons {
+                if !response.buttons.contains(&row) {
+                    response.buttons.push(row);
+                }
+            }
+        }
+    }
+    response.limit_text();
+    Ok(Some(response))
 }
 
 async fn respond(
     scope: Scope,
     id: i64,
-    intent: Intent,
+    mut question: Question,
+    mut checks: intake::Checks,
     mut d: Discussion,
     view: &str,
     continuing: bool,
 ) -> Result<Answer> {
     let l = ledger::read(&scope).await?;
     let state = &l.state;
-    let inquiry = match intent {
-        Intent::NextEvent { .. } => return next().await,
-        Intent::Plan {
-            question: Question { ask: Ask::Summary, .. },
-            ..
-        } => return overview(&scope, &l, false).await,
-        Intent::Plan { mut question, checks } => {
-            if view != "photo" {
-                d.resolve_trip(&mut question, &checks, continuing);
-            } else if !continuing {
-                d = Discussion::default();
-            }
-            if (l.demo || super::super::playground::enabled())
-                && let Some(title) = &question.name
-                && let Some(trip) = state.cards.iter().find(|c| {
-                    c.rule.travel_start.is_some()
-                        && match question.ask {
-                            Ask::Afford => title.eq_ignore_ascii_case(&c.rule.name),
-                            Ask::Holiday => title
-                                .split_whitespace()
-                                .any(|word| word.eq_ignore_ascii_case(&c.rule.name)),
-                            _ => false,
-                        }
-                })
-            {
-                question.ask = Ask::Holiday;
-                question.name = Some(trip.rule.name.clone());
-            }
-            if matches!(
-                question.ask,
-                Ask::Bought | Ask::Paid | Ask::Refund | Ask::Reserve | Ask::Skip
-            ) {
-                return Ok(plain(BOARD));
-            }
-            let unanchored = checks.next_week && next_week(&mut question, &d).is_none();
-            if question.ask == Ask::Afford && question.name.is_none() && d.current.as_ref().and_then(trip).is_some() {
-                question.ask = Ask::FollowUp;
-            }
-            if question.ask == Ask::FollowUp && matches!(d.prompt, Prompt::Purchase(_)) {
-                question.ask = Ask::Afford;
-            }
-            let uncertain = checks.uncertain.contains(&Field::Amount);
-            let dates = unanchored || checks.uncertain.contains(&Field::Date);
-            let travel = unanchored
-                || question.travel_start.is_some()
-                || question.travel_end.is_some()
-                || d.current
-                    .as_ref()
-                    .and_then(trip)
-                    .is_some_and(|r| r.travel_start.is_some());
-            let holiday = matches!(question.ask, Ask::Holiday)
-                || question.travel_start.is_some()
-                || question.travel_end.is_some()
-                || matches!(question.ask, Ask::FollowUp) && d.current.as_ref().and_then(trip).is_some();
-            if uncertain {
-                question.amount = None;
-                question.deposit = None;
-                question.cushion = None;
-            }
-            if dates {
-                question.travel_start = None;
-                question.travel_end = None;
-                question.deadline = None;
-                question.deposit_by = None;
-            }
-            if uncertain || (question.amount.is_none() && question.ask == Ask::Afford && !holiday) {
-                let name = question
+    let lang = d.language;
+    match question.ask {
+        Ask::Summary => return overview(&scope, &l, false, lang).await,
+        Ask::Bought => {
+            if let Some(Inquiry::Buy { name, amount, .. }) = &d.current {
+                if question
                     .name
-                    .clone()
-                    .filter(|s| name_ok(s))
-                    .unwrap_or_else(|| "Purchase".into());
-                let waiting = if holiday || question.ask == Ask::FollowUp && d.current.is_some() {
-                    if holiday
-                        && let Some(
-                            Inquiry::Compare(Edit::Holiday { mut rule, cushion }) | Inquiry::Trip { mut rule, cushion },
-                        ) = plan(state, question, d.current.clone())
-                    {
-                        // An unconfirmed price must not turn a tentative change of dates into option A.
-                        rule.target = None;
-                        d.replace(Inquiry::Trip { rule, cushion });
-                    }
-                    Prompt::Total
-                } else {
-                    Prompt::Purchase(name)
-                };
-                return clarify(
-                    d,
-                    waiting,
-                    if checks.choices.is_empty() {
-                        "What’s the full price in euros? Reply with the exact amount."
-                    } else {
-                        "Which total should I check? Tap a price or reply with the exact amount in euros."
-                    },
-                    checks.choices,
-                );
-            }
-            if dates {
-                if let Some(
-                    Inquiry::Compare(Edit::Holiday { mut rule, cushion }) | Inquiry::Trip { mut rule, cushion },
-                ) = plan(state, question, d.current.clone())
+                    .as_ref()
+                    .is_some_and(|item| !item.eq_ignore_ascii_case(name))
                 {
-                    if travel {
-                        rule.travel_start = None;
-                        rule.travel_end = None;
-                    } else {
-                        rule.deadline = None;
-                    }
-                    d.replace(Inquiry::Trip { rule, cushion });
+                    return Ok(plain(lang.pick(
+                        "That’s a different item. Which purchase do you mean?",
+                        "Dat is een ander artikel. Welke aankoop bedoel je?",
+                        "Dit is ’n ander item. Watter aankoop bedoel jy?",
+                    )));
                 }
-                if travel {
-                    return clarify(
-                        d,
-                        Prompt::Start,
-                        "Which date should the trip start? Reply with YYYY-MM-DD.",
-                        vec![],
-                    );
+                if !checks.missing.is_empty() || question.amount.is_some_and(|v| !price(v)) {
+                    return clarify(d, Prompt::Paid, ask_for(&Prompt::Paid, lang), vec![]);
                 }
-                return clarify(
-                    d,
-                    Prompt::Deadline,
-                    "When is the final payment due? Reply with YYYY-MM-DD.",
-                    vec![],
-                );
+                if let Some(paid) = question.amount.filter(|v| v != amount) {
+                    let choices = vec![*amount, paid];
+                    return clarify(d, Prompt::Paid, ask_for(&Prompt::Paid, lang), choices);
+                }
             }
-            plan(state, question, d.current.clone())
+            return purchase_confirmation(id, d, &l);
         }
-        Intent::Scenario {
-            purpose,
-            amount: Some(amount),
-            checks,
-            ..
-        } if purpose.is_empty() && price(amount) && checks.uncertain.is_empty() => d.amount(amount),
-        Intent::Goal {
-            name,
-            operation: None,
-            amount,
-            checks,
-            ..
-        } if checks.uncertain.is_empty() => return idea(name, amount).await,
-        Intent::Budget { category, period, .. }
-            if category.as_deref() != Some("groceries") && period.as_deref().is_none_or(|p| p == &state.today[..7]) =>
-        {
-            return overview(&scope, &l, true).await;
+        Ask::Paid | Ask::Refund | Ask::Reserve | Ask::Skip => return Ok(board_only(lang)),
+        _ => (),
+    }
+    if d.other
+        .as_ref()
+        .is_some_and(|(name, _)| question.name.as_ref().is_some_and(|n| name.eq_ignore_ascii_case(n)))
+        && matches!(question.ask, Ask::FollowUp | Ask::Holiday)
+        && let Some(other) = d.other_trip().await?
+    {
+        d = other;
+    }
+    // Determine the task before pausing the old one, even if “afford” referred to a holiday.
+    if question.ask == Ask::Afford
+        && (question.travel_start.is_some()
+            || question.travel_end.is_some()
+            || question.name.as_deref().is_some_and(intake::trip_label))
+    {
+        question.ask = Ask::Holiday;
+    }
+    if let Prompt::Purchase(name) = &d.prompt
+        && matches!(question.ask, Ask::FollowUp | Ask::Afford)
+    {
+        question.ask = Ask::Afford;
+        question.name.get_or_insert_with(|| name.clone());
+    }
+    let previous = d.named_trip();
+    let paused = d.pause_for(question.ask == Ask::Holiday);
+    if view == "photo" && !continuing {
+        d.reset();
+    } else {
+        d.resolve_trip(&mut question, &checks, continuing);
+    }
+    if matches!(question.ask, Ask::Afford | Ask::Holiday) && d.current.is_none() {
+        d.paused = paused;
+    }
+    if question.ask == Ask::Holiday
+        && let Some((name, id)) = previous
+        && question
+            .name
+            .as_ref()
+            .is_some_and(|n| !name.eq_ignore_ascii_case(n) && !intake::trip_label(n))
+    {
+        d.other = Some((name, id));
+    }
+    if question.ask == Ask::FollowUp
+        && question.name.as_deref().is_none_or(intake::trip_label)
+        && matches!(d.prompt, Prompt::None | Prompt::Destination)
+        && checks.missing.is_empty()
+        && let (Some((first, _)), Some((second, _))) = (d.named_trip(), &d.other)
+        && d.other_trip().await?.is_some()
+    {
+        let text = if let Some(value) = question.amount.filter(|v| price(*v)) {
+            let amount = lang.amount(value);
+            say!(
+                lang,
+                "Is {amount} for {first} or {second}?",
+                "Is {amount} voor {first} of {second}?",
+                "Is {amount} vir {first} of {second}?"
+            )
+        } else {
+            say!(
+                lang,
+                "Is that for {first} or {second}?",
+                "Is dat voor {first} of {second}?",
+                "Is dit vir {first} of {second}?"
+            )
+        };
+        d.prompt = Prompt::Destination;
+        d.pending_edit = Some((question, checks.next_week));
+        d.choices.clear();
+        return plain(text)
+            .row(vec![button(&first, "trip0"), button(second, "trip1")])
+            .remember(d);
+    }
+    if (l.demo || super::super::playground::enabled())
+        && let Some(title) = &question.name
+        && let Some(trip) = state.cards.iter().find(|c| {
+            c.rule.travel_start.is_some()
+                && match question.ask {
+                    Ask::Afford => title.eq_ignore_ascii_case(&c.rule.name),
+                    Ask::Holiday => title
+                        .split_whitespace()
+                        .any(|word| word.eq_ignore_ascii_case(&c.rule.name)),
+                    _ => false,
+                }
+        })
+    {
+        question.ask = Ask::Holiday;
+        question.name = Some(trip.rule.name.clone());
+    }
+    if checks.next_week && next_week(&mut question, &d).is_none() {
+        checks.missing.push(Prompt::Start);
+    }
+    if question.ask == Ask::Afford && question.name.is_none() && d.current.as_ref().and_then(trip).is_some() {
+        question.ask = Ask::FollowUp;
+    }
+    if question.ask == Ask::FollowUp && d.current.is_none() {
+        return Ok(no_preview(lang));
+    }
+    let holiday = question.ask == Ask::Holiday
+        || question.travel_start.is_some()
+        || question.travel_end.is_some()
+        || question.ask == Ask::FollowUp && d.current.as_ref().and_then(trip).is_some();
+    if !holiday && (question.ask == Ask::Afford && question.amount.is_none() || !checks.missing.is_empty()) {
+        let name = question
+            .name
+            .filter(|s| name_ok(s))
+            .or_else(|| match &d.current {
+                Some(Inquiry::Buy { name, .. }) => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Purchase".into());
+        d.reference = id;
+        return clarify(d, Prompt::Purchase(name), ask_for(&Prompt::Total, lang), checks.choices);
+    }
+    let Some(mut inquiry) = plan(state, question, d.current.clone()) else {
+        return plain(clarification(lang)).row(vec![button("Menu", "menu")]).remember(d);
+    };
+    if !checks.missing.is_empty()
+        && let Inquiry::Compare(Edit::Holiday { mut rule, mut cushion }) | Inquiry::Trip { mut rule, mut cushion } =
+            inquiry
+    {
+        for term in &checks.missing {
+            match term {
+                Prompt::Total => rule.target = None,
+                Prompt::Deposit => rule.deposit = None,
+                Prompt::Cushion => cushion = None,
+                Prompt::DepositBy => rule.deposit_by = None,
+                Prompt::Deadline => rule.deadline = None,
+                Prompt::Start => rule.travel_start = None,
+                Prompt::End => rule.travel_end = None,
+                _ => (),
+            }
         }
-        _ => return Ok(plain(BOARD)),
-    };
-    let Some(inquiry) = inquiry else {
-        return plain(CLARIFY).row(vec![button("Menu", "menu")]).remember(d);
-    };
+        inquiry = Inquiry::Trip { rule, cushion };
+        d.replace(inquiry);
+        let mut missing = checks.missing.into_iter();
+        let term = missing.next().ok_or_else(unavailable)?;
+        d.reference = id;
+        d.pending.extend(missing);
+        let text = ask_for(&term, lang);
+        return clarify(d, term, text, checks.choices);
+    }
     d.replace(inquiry);
     render(&scope, &l, id, d, view).await
 }

@@ -250,6 +250,16 @@ impl Google {
                 None,
             )
             .await?;
+        Self::first_gap(window, limit, zone.as_deref(), events, exclude)
+    }
+
+    pub(super) fn first_gap(
+        window: Window,
+        limit: Timestamp,
+        zone: Option<&str>,
+        events: Vec<Value>,
+        exclude: Option<&EventRef>,
+    ) -> Result<Availability> {
         let mut intervals = Vec::new();
         for event in events {
             if let Some(previous) = exclude
@@ -263,8 +273,8 @@ impl Google {
             if event["status"] == "cancelled" || event["transparency"] == "transparent" {
                 continue;
             }
-            let from = instant(&event["start"], zone.as_deref()).ok_or_else(unavailable)?;
-            let to = instant(&event["end"], zone.as_deref()).ok_or_else(unavailable)?;
+            let from = instant(&event["start"], zone).ok_or_else(unavailable)?;
+            let to = instant(&event["end"], zone).ok_or_else(unavailable)?;
             if to <= from {
                 return Err(unavailable());
             }

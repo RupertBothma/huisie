@@ -1,5 +1,5 @@
 use super::{Google, domain_now, local, unavailable};
-use crate::config::services::Huisie;
+use crate::{config::services::Huisie, household::language::Language};
 use laravel::{
     Result,
     http::client::reqwest::Url,
@@ -8,24 +8,32 @@ use laravel::{
 use serde_json::{Value, json};
 
 pub(in crate::household) async fn next_message() -> Result<Value> {
+    next_in(Language::English).await
+}
+
+pub(in crate::household) async fn next_in(lang: Language) -> Result<Value> {
     let now = domain_now();
     if crate::household::playground::enabled() {
-        let (event, note) = super::guest::next(now).await?;
-        let mut message = preview(&event, now)?;
+        let (event, note) = super::guest::next(now, lang).await?;
+        let mut message = preview(&event, now, lang)?;
         message["text"] = json!(format!("{}{note}", message["text"].as_str().ok_or_else(unavailable)?));
         message.as_object_mut().unwrap().remove("url");
         return Ok(message);
     }
     let Some(event) = Google::open().await?.next(now).await? else {
-        return Ok(json!({"text":"No upcoming events on the shared calendar."}));
+        return Ok(
+            json!({"text":lang.pick("No upcoming events on the shared calendar.","Er staan geen afspraken meer in de gedeelde agenda.","Daar is geen komende afsprake op die gedeelde kalender nie.")}),
+        );
     };
-    preview(&event, now)
+    preview(&event, now, lang)
 }
 
-fn preview(event: &Value, now: i64) -> Result<Value> {
-    let mut heading = "Up next".to_owned();
+fn preview(event: &Value, now: i64, lang: Language) -> Result<Value> {
+    let mut heading = lang
+        .pick("Up next", "Eerstvolgende afspraak", "Volgende afspraak")
+        .to_owned();
     if event["status"] == "tentative" {
-        heading.push_str(" · Tentative");
+        heading.push_str(lang.pick(" · Tentative", " · Voorlopig", " · Voorlopig"));
     }
     let (day, when) = if let Some(date) = event["start"]["date"].as_str() {
         // All-day dates belong to the calendar. Google's last date is exclusive.
@@ -39,13 +47,13 @@ fn preview(event: &Value, now: i64) -> Result<Value> {
             return Err(unavailable());
         }
         let dates = if last == day {
-            day.strftime("%A %-d %B %Y").to_string()
+            lang.date(day, "%A %-d %B %Y")
         } else if day.year() == last.year() && day.month() == last.month() {
-            format!("{}–{}", day.day(), last.strftime("%-d %B %Y"))
+            format!("{}–{}", day.day(), lang.date(last, "%-d %B %Y"))
         } else {
-            format!("{} – {}", day.strftime("%-d %B %Y"), last.strftime("%-d %B %Y"))
+            format!("{} – {}", lang.date(day, "%-d %B %Y"), lang.date(last, "%-d %B %Y"))
         };
-        (day, format!("{dates}\nAll day"))
+        (day, format!("{dates}\n{}", lang.pick("All day", "Hele dag", "Heeldag")))
     } else {
         let parse = |v: &Value| {
             v["dateTime"]
@@ -82,15 +90,16 @@ fn preview(event: &Value, now: i64) -> Result<Value> {
         let dates = if from.date() == to.date() {
             format!(
                 "{}\n{}–{} · Amsterdam",
-                from.strftime("%A %-d %B %Y"),
+                lang.date(from.date(), "%A %-d %B %Y"),
                 from.strftime("%H:%M"),
                 to.strftime("%H:%M")
             )
         } else {
             format!(
-                "{}\nUntil {} · Amsterdam",
-                from.strftime("%a %-d %b %Y, %H:%M"),
-                to.strftime("%a %-d %b %Y, %H:%M")
+                "{}\n{} {} · Amsterdam",
+                format_args!("{}, {}", lang.date(from.date(), "%a %-d %b %Y"), from.strftime("%H:%M")),
+                lang.pick("Until", "Tot", "Tot"),
+                format_args!("{}, {}", lang.date(to.date(), "%a %-d %b %Y"), to.strftime("%H:%M"))
             )
         };
         (from.date(), dates)
@@ -102,7 +111,7 @@ fn preview(event: &Value, now: i64) -> Result<Value> {
         .collect::<Vec<_>>()
         .join(" ");
     let title = if title.is_empty() {
-        "Calendar event".to_owned()
+        lang.pick("Calendar event", "Afspraak", "Afspraak").to_owned()
     } else if title.chars().count() > 80 {
         format!("{}…", title.chars().take(79).collect::<String>())
     } else {

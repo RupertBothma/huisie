@@ -48,7 +48,7 @@ enum Update {
 }
 
 pub(super) enum Trigger {
-    Direct(Option<i64>),
+    Direct(Option<i64>, Option<Quote>),
     Conversation(Option<Quote>),
     Reaction,
 }
@@ -103,7 +103,7 @@ pub async fn receive(request: Request) -> Result<Response> {
                     wall_now(),
                     *message_id,
                     input,
-                    Trigger::Direct(None),
+                    Trigger::Direct(None, None),
                 )
                 .await?;
                 return Ok(Json(ack).into_response());
@@ -205,7 +205,16 @@ fn planning_message(tg: &Telegram, message: &Value) -> Option<(Input, Trigger)> 
     if partner_quote && (!in_group(tg, quoted) || !original(quoted) || partner(tg, &quoted["from"]).is_none()) {
         return None;
     }
-    let direct = || Trigger::Direct(saved_option(tg, quoted));
+    let saved = saved_option(tg, quoted);
+    let quote = if partner_quote {
+        Some(Quote {
+            actor: if quoted["from"]["id"] == tg.a { 1 } else { 2 },
+            source: quoted["message_id"].as_i64().filter(|v| *v > 0)?,
+            input: content(quoted, wording(quoted), 0)?,
+        })
+    } else {
+        None
+    };
     let question = if first.starts_with('/') {
         let cmd = match first.split_once('@') {
             Some((cmd, name)) if name.eq_ignore_ascii_case(bot) => cmd,
@@ -235,7 +244,7 @@ fn planning_message(tg: &Telegram, message: &Value) -> Option<(Input, Trigger)> 
                     text: format!("{cmd}{}", &text[first.len()..]),
                     reply_to: reply,
                 },
-                direct(),
+                Trigger::Direct(saved, None),
             ));
         }
         text[first.len()..].trim()
@@ -245,30 +254,12 @@ fn planning_message(tg: &Telegram, message: &Value) -> Option<(Input, Trigger)> 
     } else if reply.is_some() || mention.is_some_and(|name| name.eq_ignore_ascii_case(bot)) {
         text
     } else {
-        // Keep the new message and its direct quote distinct. Never follow a reply chain.
-        let quote = if partner_quote {
-            Some(Quote {
-                actor: if quoted["from"]["id"] == tg.a { 1 } else { 2 },
-                source: quoted["message_id"].as_i64().filter(|v| *v > 0)?,
-                input: content(quoted, wording(quoted), 0)?,
-            })
-        } else {
-            None
-        };
         return Some((content(message, text, 0)?, Trigger::Conversation(quote)));
     };
-
-    let input = if partner_quote && message["voice"].is_null() && message["photo"].is_null() {
-        let text = format!(
-            "Quoted household text: {}\nQuestion: {}",
-            json!(wording(quoted)),
-            question
-        );
-        content(quoted, &text, 0)?
-    } else {
-        content(message, question, reply.unwrap_or_default())?
-    };
-    Some((input, direct()))
+    Some((
+        content(message, question, reply.unwrap_or_default())?,
+        Trigger::Direct(saved, quote),
+    ))
 }
 
 fn acknowledgement(text: &str) -> bool {

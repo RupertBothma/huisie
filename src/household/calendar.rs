@@ -3,6 +3,7 @@ mod guest;
 mod next;
 mod preview;
 
+use super::language::{Language, say};
 use super::{
     Scope, budget, domain_now, goals,
     intake::{Change, Recipients},
@@ -16,7 +17,7 @@ use laravel::{
     Result, db,
     time::{Timestamp, ToSpan, ZonedDateTime, civil::Date},
 };
-pub(super) use next::next_message;
+pub(super) use next::{next_in, next_message};
 use preview::Stage;
 pub(super) use preview::{Proposal, edit, instant, prepare, resolve, valid_fields};
 use serde::{Deserialize, Serialize};
@@ -135,12 +136,18 @@ pub(super) fn week(today: Date, next: bool) -> Result<(Date, Date)> {
 }
 
 // An agenda describes the requested days. Only a trip comparison should look for alternative dates.
-pub(super) async fn agenda(scope: &Scope, first: Date, last: Date) -> Result<String> {
+pub(super) async fn agenda(scope: &Scope, first: Date, last: Date, lang: Language) -> Result<String> {
     if last < first || !scope.is_current().await? {
         return Err(unavailable());
     }
     if last > first.checked_add(90.days())? {
-        return Ok("That’s more than three months. Which week should I check first?".into());
+        return Ok(lang
+            .pick(
+                "That’s more than three months. Which week should I check first?",
+                "Dat is meer dan drie maanden. Welke week zal ik eerst bekijken?",
+                "Dis meer as drie maande. Watter week moet ek eerste nagaan?",
+            )
+            .into());
     }
     let mut windows = vec![];
     let mut day = first;
@@ -160,7 +167,7 @@ pub(super) async fn agenda(scope: &Scope, first: Date, last: Date) -> Result<Str
     }
     let guest = super::playground::enabled();
     let (busy, mut detail) = if guest {
-        guest::check(&windows, first, last).await?
+        guest::check(&windows, first, last, lang).await?
     } else {
         (Google::open().await?.travel(&windows).await?, String::new())
     };
@@ -168,45 +175,83 @@ pub(super) async fn agenda(scope: &Scope, first: Date, last: Date) -> Result<Str
         return Err(unavailable());
     }
     let mut free = vec![];
+    let rest = lang.pick("the rest of today", "de rest van vandaag", "die res van vandag");
     for (window, conflict) in windows.iter().zip(busy) {
         match conflict {
             None => {
                 let date = local(window.start)?.date();
                 free.push(if date == today {
-                    "the rest of today".to_owned()
+                    rest.to_owned()
                 } else {
-                    date.strftime("%A").to_string()
+                    lang.date(date, "%A")
                 });
             }
-            Some(at) if !guest => detail.push_str(&format!(
-                "\nBusy on {} (Amsterdam).",
-                local(at)?.strftime("%a %-d %b from %H:%M")
-            )),
+            Some(at) if !guest => {
+                let time = local(at)?;
+                let day = lang.date(time.date(), "%a %-d %b");
+                let hour = time.strftime("%H:%M");
+                detail.push_str(&say!(
+                    lang,
+                    "\nBusy on {day} from {hour} (Amsterdam).",
+                    "\nBezet op {day} vanaf {hour} (Amsterdam).",
+                    "\nBesig op {day} vanaf {hour} (Amsterdam)."
+                ));
+            }
             Some(_) => (),
         }
     }
 
     let span = if first == last {
-        first.strftime("%A %-d %b").to_string()
+        lang.date(first, "%A %-d %b")
     } else {
-        format!("{} – {}", first.strftime("%a %-d %b"), last.strftime("%a %-d %b"))
+        format!("{} – {}", lang.date(first, "%a %-d %b"), lang.date(last, "%a %-d %b"))
     };
     let summary = match free.as_slice() {
         [] => return Ok(detail.trim().to_owned()),
-        _ if free.len() == windows.len() && first == today && first == last => "Nothing else planned today.".into(),
+        _ if free.len() == windows.len() && first == today && first == last => lang
+            .pick(
+                "Nothing else planned today.",
+                "Vandaag staat er verder niets gepland.",
+                "Daar is niks verder vir vandag beplan nie.",
+            )
+            .into(),
         _ if free.len() == windows.len() && first == today => {
-            format!("Nothing else planned through {}.", last.strftime("%A %-d %b"))
+            let end = lang.date(last, "%A %-d %b");
+            say!(
+                lang,
+                "Nothing else planned through {end}.",
+                "Verder niets gepland tot en met {end}.",
+                "Niks verder beplan tot en met {end} nie."
+            )
         }
-        _ if free.len() == windows.len() => format!("{span} looks clear on the family calendar."),
-        _ if windows.len() > 7 => format!(
-            "{} days look open between {} and {}.",
-            free.len(),
-            first.strftime("%-d %b"),
-            last.strftime("%-d %b")
+        _ if free.len() == windows.len() => say!(
+            lang,
+            "{span} looks clear on the family calendar.",
+            "{span} lijkt vrij in de gezinsagenda.",
+            "{span} lyk oop op die gesinskalender."
         ),
-        [one] if one == "the rest of today" => "The rest of today is open.".into(),
-        [one] => format!("{one} is open."),
-        _ => format!("Open days · {}", free.join(", ")),
+        _ if windows.len() > 7 => {
+            let days = free.len();
+            say!(
+                lang,
+                "{days} days look open · {span}.",
+                "{days} dagen lijken vrij · {span}.",
+                "{days} dae lyk oop · {span}."
+            )
+        }
+        [one] if one == rest => lang
+            .pick(
+                "The rest of today is open.",
+                "De rest van vandaag is vrij.",
+                "Die res van vandag is oop.",
+            )
+            .into(),
+        [one] => say!(lang, "{one} is open.", "{one} is vrij.", "{one} is oop."),
+        _ => format!(
+            "{} · {}",
+            lang.pick("Open days", "Vrije dagen", "Oop dae"),
+            free.join(", ")
+        ),
     };
     Ok(format!("{summary}\n\n{}", detail.trim()).trim_end().to_owned())
 }
@@ -234,7 +279,7 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
     }
     let guest = super::playground::enabled();
     let (conflicts, detail) = if guest {
-        guest::check(&windows, start, end).await?
+        guest::check(&windows, start, end, Language::English).await?
     } else {
         (Google::open().await?.travel(&windows).await?, String::new())
     };
@@ -294,6 +339,89 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
         clash: Some(clash.to_string()),
         alternative,
     })
+}
+
+pub(super) async fn check_time(
+    scope: &Scope,
+    date: &str,
+    from: &str,
+    to: Option<&str>,
+    lang: Language,
+) -> Result<(String, bool)> {
+    if !scope.is_current().await? {
+        return Err(unavailable());
+    }
+    let start = instant(date, from).ok_or_else(unavailable)?;
+    let end = match to {
+        Some(until) => instant(date, until).ok_or_else(unavailable)?,
+        // A time without a duration asks about that minute only.
+        None => start + 60,
+    };
+    let window = Window { start, end };
+    let day = local(start)?;
+    if end <= start || end > next_midnight(&day)?.as_second() {
+        return Err(unavailable());
+    }
+    let mut detail = String::new();
+    let result = if super::playground::enabled() {
+        let events = guest::events()?;
+        if let Some((at, event)) = events.iter().find(|(at, _)| *at < end && *at + 7200 > start) {
+            let name = event["summary"].as_str().ok_or_else(unavailable)?;
+            detail = format!(
+                " · {name} {}–{}",
+                local(*at)?.strftime("%H:%M"),
+                local(at + 7200)?.strftime("%H:%M")
+            );
+        }
+        let items = events.into_iter().map(|(_, event)| event).collect();
+        Google::first_gap(window, next_midnight(&day)?, Some(ZONE), items, None)?
+    } else {
+        Google::open().await?.availability(window, None).await?
+    };
+    if !scope.is_current().await? {
+        return Err(unavailable());
+    }
+    let when = format!(
+        "{} · {from}{}",
+        lang.date(day.date(), "%A %-d %b"),
+        to.map(|v| format!("–{v}")).unwrap_or_default()
+    );
+    match result {
+        Availability::Unknown => Err(unavailable()),
+        Availability::Free => Ok((
+            say!(
+                lang,
+                "{when} looks clear on the family calendar.",
+                "{when} lijkt vrij in de gezinsagenda.",
+                "{when} lyk oop op die gesinskalender."
+            ),
+            true,
+        )),
+        Availability::Busy(alternative) => {
+            let mut answer = say!(
+                lang,
+                "{when} clashes{detail}.",
+                "{when} is bezet{detail}.",
+                "{when} is besig{detail}."
+            );
+            if to.is_some()
+                && let Some(later) = alternative
+            {
+                let hours = format!(
+                    "{}–{}",
+                    local(later.start)?.strftime("%H:%M"),
+                    local(later.end)?.strftime("%H:%M")
+                );
+                answer.push_str(&say!(
+                    lang,
+                    " The next opening is {hours}.",
+                    " De eerstvolgende vrije plek is {hours}.",
+                    " Die volgende opening is {hours}."
+                ));
+            }
+            Ok((answer, false))
+        }
+    }
 }
 
 pub async fn find_slots(scope: &Scope, window: Window) -> Result<Availability> {

@@ -30,9 +30,11 @@ fn channel(tg: &Telegram) -> String {
 pub(super) async fn reset() -> Result<()> {
     db::transaction(async |tx| {
         tx.query("UPDATE home_access SET alerts_for=NULL").update().await?;
-        tx.query("UPDATE home_notices SET claimed=1,payload=NULL,answer_id=NULL,expires_at=0")
-            .update()
-            .await?;
+        tx.query(
+            "UPDATE home_notices SET claimed=1,payload=NULL,cancel_token=NULL,topic=NULL,answer_id=NULL,expires_at=0",
+        )
+        .update()
+        .await?;
         Ok(())
     })
     .await
@@ -43,6 +45,60 @@ async fn both(group: &str) -> Result<bool> {
         .scalar::<i64>()
         .await?
         == Some(2))
+}
+
+fn idea_channel() -> Option<String> {
+    if super::playground::enabled() || !super::home::agent() {
+        return None;
+    }
+    laravel::config()
+        .section::<crate::config::services::Huisie>()
+        .telegram
+        .as_ref()
+        .map(channel)
+}
+
+pub(super) async fn watch_idea(idea: &assistant::watch::Idea) -> Result<Option<String>> {
+    let Some(group) = idea_channel() else { return Ok(None) };
+    let key = format!("idea:{}", idea.goal);
+    let payload = crypt::encrypt(idea)?;
+    let expires = idea.expires()?;
+    let check = wall_now() + 60;
+    let cancel = laravel::str::random(24);
+    // A replay of a button must not restart a completed or cancelled alert.
+    db::transaction(async |tx| {
+        if !both(&group).await? {
+            return Ok(None);
+        }
+        db::query!(
+            tx,
+            "INSERT INTO home_notices(channel,token,kind,payload,check_after,expires_at,cancel_token)
+            VALUES({group},{key},'review',{payload},{check},{expires},{cancel}) ON CONFLICT(channel,token) DO NOTHING"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            tx,
+            "SELECT cancel_token FROM home_notices WHERE channel={group} AND token={key}
+            AND payload IS NOT NULL AND claimed=0"
+        )
+        .scalar::<String>()
+        .await
+    })
+    .await
+}
+
+// The button can cancel only its own alert, even after the price preview has expired.
+pub(super) async fn cancel_idea(cancel: &str) -> Result<bool> {
+    let Some(group) = idea_channel() else { return Ok(false) };
+    let now = wall_now();
+    Ok(db::query!(
+        "UPDATE home_notices SET claimed=1,payload=NULL,cancel_token=NULL
+        WHERE channel={group} AND cancel_token={cancel} AND expires_at>{now} AND payload IS NOT NULL"
+    )
+    .update()
+    .await?
+        == 1)
 }
 
 async fn enqueue(group: &str, token: &str, kind: &str) -> Result<bool> {
@@ -67,7 +123,7 @@ pub(super) async fn question(
     let (heard, saved, quote, ttl) = match trigger {
         telegram::Trigger::Conversation(quote) => (Some(now), None, quote, CHAT_WINDOW),
         telegram::Trigger::Reaction => (Some(now), None, None, CHAT_WINDOW),
-        telegram::Trigger::Direct(saved) => (None, saved, None, PREVIEW_WINDOW),
+        telegram::Trigger::Direct(saved, quote) => (None, saved, quote, PREVIEW_WINDOW),
     };
     if !(-30..=ttl.min(300)).contains(&now.saturating_sub(sent)) {
         return Ok(());
@@ -135,7 +191,7 @@ pub(super) async fn command(tg: &Telegram, id: i64, sender: i64, sent: i64, text
                 .update()
                 .await?;
             if kind == "off" {
-                db::query!("UPDATE home_notices SET claimed=1 WHERE kind IN ('payday','review') AND claimed=0")
+                db::query!("UPDATE home_notices SET claimed=1,payload=NULL,cancel_token=NULL WHERE kind IN ('payday','review')")
                     .update()
                     .await?;
             }
@@ -160,7 +216,7 @@ pub(crate) async fn payday(tg: &Telegram, now: i64) -> Result<()> {
     let cutoff = wall_now() - 86400;
     let current = wall_now();
     db::query!(
-        "UPDATE home_notices SET payload=NULL,answer_id=NULL WHERE payload IS NOT NULL AND expires_at<={current}"
+        "UPDATE home_notices SET payload=NULL,topic=NULL,answer_id=NULL,cancel_token=NULL WHERE (payload IS NOT NULL OR topic IS NOT NULL) AND expires_at<={current}"
     )
     .update()
     .await?;
@@ -224,19 +280,25 @@ async fn current(group: &str, turn: i64) -> Result<bool> {
     .is_some())
 }
 
-async fn last_preview(group: &str, turn: i64, now: i64) -> Result<(Option<String>, bool)> {
+// A side question restarts the pause without refreshing the original quote.
+async fn last_preview(group: &str, turn: i64, now: i64) -> Result<(Option<String>, bool, Option<String>)> {
     let last = db::query!(
-        "SELECT payload,expires_at FROM home_notices WHERE channel={group} AND rowid<{turn}
-         AND answer_id IS NOT NULL AND expires_at>{now} ORDER BY rowid DESC LIMIT 1"
+        "SELECT payload, MAX(CASE WHEN answer_id IS NOT NULL THEN expires_at END) OVER () AS last_reply,
+         FIRST_VALUE(topic) OVER (ORDER BY rowid DESC) AS latest
+         FROM home_notices WHERE channel={group} AND rowid<{turn} AND expires_at>{now}
+         AND (answer_id IS NOT NULL OR topic='dismissed')
+         ORDER BY CASE WHEN payload IS NOT NULL OR topic='dismissed' THEN 0 ELSE 1 END, rowid DESC LIMIT 1"
     )
     .select_one()
     .await?;
     Ok(match last {
         Some(row) => (
             row.try_get::<Option<String>>("payload")?,
-            row.try_get::<i64>("expires_at")? - PREVIEW_WINDOW > now - 60,
+            row.try_get::<Option<i64>>("last_reply")?
+                .is_some_and(|t| t - PREVIEW_WINDOW > now - 60),
+            row.try_get::<Option<String>>("latest")?,
         ),
-        None => (None, false),
+        None => (None, false, None),
     })
 }
 
@@ -270,9 +332,9 @@ async fn conversation(
     add(latest);
     let skip = messages.len().saturating_sub(6);
     let messages = messages.into_values().skip(skip).collect();
-    let (previous, recent) = last_preview(group, turn, now).await?;
+    let (previous, recent, topic) = last_preview(group, turn, now).await?;
     // Let a correction or command interrupt a slow transcription or model request.
-    let task = Box::pin(assistant::participate(scope, id, messages, previous, recent));
+    let task = Box::pin(assistant::participate(scope, id, messages, previous, recent, topic));
     let mut task = std::pin::pin!(super::worker::while_awake(task));
     loop {
         tokio::select! {
@@ -286,6 +348,16 @@ async fn conversation(
     }
 }
 
+fn home_scope(actor_id: i64) -> super::Scope {
+    super::Scope {
+        chat_id: 0,
+        actor_id,
+        access_epoch: 1,
+        update_id: 0,
+        inbox_attempt: None,
+    }
+}
+
 // Claim before sending. Losing a hint is preferable to replaying an uncertain Telegram request.
 pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
     let group = channel(tg);
@@ -294,8 +366,9 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
     let Some(row) = db::query!(
         "UPDATE home_notices SET claimed=1 WHERE rowid=(
         SELECT rowid FROM home_notices WHERE channel={group} AND claimed=0 AND expires_at>{now}
-        AND (heard_at IS NULL OR heard_at<={ready}) ORDER BY heard_at IS NOT NULL,rowid LIMIT 1
-        ) RETURNING rowid AS turn,kind,token,payload,heard_at"
+        AND (heard_at IS NULL OR heard_at<={ready}) AND (check_after IS NULL OR check_after<={now})
+        ORDER BY check_after IS NOT NULL,heard_at IS NOT NULL,rowid LIMIT 1
+        ) RETURNING rowid AS turn,kind,token,payload,heard_at,check_after"
     )
     .update_returning()
     .await?
@@ -307,10 +380,46 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
     let automatic = row.try_get::<Option<i64>>("heard_at")?.is_some();
     let token = row.try_get::<String>("token")?;
     let question = row.try_get::<Option<String>>("payload")?;
+    let check = row.try_get::<Option<i64>>("check_after")?.is_some();
+    let mut idea = None;
+    if check {
+        if !super::home::agent() || !both(&group).await? {
+            return Ok(false);
+        }
+        let Some(payload) = question.as_deref() else {
+            return Ok(false);
+        };
+        let saved: assistant::watch::Idea = crypt::decrypt(payload)?;
+        let hour = calendar::local(now)?.hour();
+        let ready = if (7..22).contains(&hour) {
+            saved.ready(&home_scope(1)).await.unwrap_or(Some(false))
+        } else {
+            Some(false)
+        };
+        if ready == Some(false) {
+            let later = now + 900;
+            db::query!(
+                "UPDATE home_notices SET claimed=0,check_after={later} WHERE channel={group} AND token={token}
+                AND payload IS NOT NULL AND expires_at>{now}"
+            )
+            .update()
+            .await?;
+            return Ok(false);
+        }
+        if ready.is_none() {
+            db::query!(
+                "UPDATE home_notices SET payload=NULL,cancel_token=NULL WHERE channel={group} AND token={token}"
+            )
+            .update()
+            .await?;
+            return Ok(false);
+        }
+        idea = Some(saved);
+    }
     if automatic && (!super::home::agent() || question.is_none()) {
         return Ok(false);
     }
-    if question.is_some() && !automatic {
+    if question.is_some() && !automatic && !check {
         db::query!("UPDATE home_notices SET payload=NULL WHERE channel={group} AND token={token}")
             .update()
             .await?;
@@ -325,6 +434,7 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
     }
     let agreed = both(&group).await?;
     let mut context = None;
+    let mut topic = None;
     let mut chart = None;
     let mut reply_to_message = None;
     let mut ask = false;
@@ -338,13 +448,7 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
             let actor = queued.actor;
             let source = queued.source;
             reply_to_message = (source > 0).then_some(source);
-            let scope = super::Scope {
-                chat_id: 0,
-                actor_id: actor,
-                access_epoch: 1,
-                update_id: 0,
-                inbox_attempt: None,
-            };
+            let scope = home_scope(actor);
             let tapped = matches!(queued.input, telegram::Input::Callback { .. });
             let mut response = if automatic {
                 let Ok(Some(response)) = Box::pin(conversation(&group, turn, scope, queued)).await else {
@@ -352,7 +456,13 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
                 };
                 response
             } else {
-                let Question { id, input, saved, .. } = queued;
+                let Question {
+                    id,
+                    input,
+                    saved,
+                    quote,
+                    ..
+                } = queued;
                 let reply_to = match &input {
                     telegram::Input::Text { reply_to, .. }
                     | telegram::Input::Voice { reply_to, .. }
@@ -361,27 +471,67 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
                     telegram::Input::Callback { message_id, .. } => *message_id,
                     _ => return Ok(false),
                 };
-                let previous = if reply_to != 0 {
-                    db::query!(
-                        "SELECT payload FROM home_notices WHERE channel={group} AND answer_id={reply_to}
-                         AND expires_at>{now} AND payload IS NOT NULL ORDER BY rowid DESC LIMIT 1"
+                let (previous, topic) = if reply_to != 0 {
+                    match db::query!(
+                        "SELECT payload,topic FROM home_notices WHERE channel={group} AND answer_id={reply_to}
+                         AND expires_at>{now} ORDER BY rowid DESC LIMIT 1"
                     )
-                    .scalar::<String>()
+                    .select_one()
                     .await?
+                    {
+                        Some(row) => (row.try_get("payload")?, row.try_get("topic")?),
+                        None => (None, None),
+                    }
                 } else if matches!(&input, telegram::Input::Text { .. } | telegram::Input::Voice { .. })
-                    || matches!(&input, telegram::Input::Command { text, .. } if text.starts_with("/ask "))
+                    || matches!(&input, telegram::Input::Command { text, .. } if text.starts_with("/ask ") || text.starts_with("/holiday ") || text.starts_with("/afford "))
                 {
-                    last_preview(&group, turn, now).await?.0
+                    let (preview, _, detour) = last_preview(&group, turn, now).await?;
+                    (preview, detour)
                 } else {
-                    None
+                    (None, None)
                 };
-                let task = Box::pin(assistant::answer(scope, id, input, previous, saved));
+                let context = assistant::Context {
+                    previous,
+                    saved,
+                    quote: quote.map(|q| (q.actor, q.input)),
+                    topic,
+                    explicit: reply_to != 0,
+                };
+                let task = Box::pin(assistant::answer(scope, id, input, context));
                 super::worker::while_awake(task)
                     .await
                     .unwrap_or_else(|_| assistant::retry())
             };
+            if response.dismissed && automatic {
+                let expires = wall_now() + PREVIEW_WINDOW;
+                db::transaction(async |tx| {
+                    let dismissed = db::query!(
+                        tx,
+                        "UPDATE home_notices SET payload=NULL,topic='dismissed',expires_at={expires}
+                        WHERE channel={group} AND rowid={turn} AND payload IS NOT NULL AND expires_at>{now}
+                        AND NOT EXISTS (SELECT 1 FROM home_notices WHERE channel={group} AND rowid>{turn})"
+                    )
+                    .update()
+                    .await?;
+                    if dismissed > 0 {
+                        clear_turns(tx, &group, turn).await?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Ok(false);
+            }
+            topic = response.topic()?;
             if super::planning::demo::active().await? {
-                response.text = format!("Demo · fictional finances\n\n{}", response.text);
+                response.text = format!(
+                    "{}\n\n{}",
+                    response.language.pick(
+                        "Demo · fictional finances",
+                        "Demo · fictieve bedragen",
+                        "Demo · fiktiewe bedrae"
+                    ),
+                    response.text
+                );
             }
             ask = response.ask && !automatic;
             if ask && tapped {
@@ -405,6 +555,30 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
         "on" if agreed => "Both opted in to private board alerts. Use /stop to pause them.",
         "on" => "Both partners must send /notifications to enable private board alerts. Use /stop to pause.",
         "off" => "Private board alerts paused.",
+        "review" if agreed && check => {
+            let Some(saved) = idea else { return Ok(false) };
+            let at = wall_now();
+            if db::query!(
+                "UPDATE home_notices SET payload=NULL,cancel_token=NULL WHERE channel={group} AND token={token}
+                AND payload IS NOT NULL AND expires_at>{at}"
+            )
+            .update()
+            .await?
+                != 1
+            {
+                return Ok(false);
+            }
+            let lang = saved.language;
+            buttons.push(vec![assistant::link(
+                lang.pick("Review idea", "Bekijk idee", "Sien idee"),
+                &format!("#goal-{}", saved.goal),
+            )]);
+            lang.pick(
+                "A saved idea now fits the plan. Check it together.",
+                "Een bewaard idee past nu in het plan. Bekijk het samen.",
+                "’n Gestoorde idee pas nou by die plan. Kyk saam daarna.",
+            )
+        }
         "review" | "payday" if agreed => "There’s an update on your private board.",
         "link" => "Open your private board to plan together. Keep personal details there.",
         _ => return Ok(false),
@@ -431,28 +605,33 @@ pub(super) async fn deliver(tg: &Telegram) -> Result<bool> {
     let telegram::Delivery::Sent(answer_id) = telegram::send(tg, payload, chart).await else {
         return Ok(false);
     };
-    if question.is_some() {
+    if question.is_some() && !check {
         let expires = wall_now() + PREVIEW_WINDOW;
         db::transaction(async |tx| {
             db::query!(
                 tx,
-                "UPDATE home_notices SET payload={context},answer_id={answer_id},expires_at={expires}
+                "UPDATE home_notices SET payload={context},answer_id={answer_id},expires_at={expires},topic={topic}
                 WHERE channel={group} AND token={token} AND expires_at>{now}"
             )
             .update()
             .await?;
             if automatic {
-                db::query!(
-                    tx,
-                    "UPDATE home_notices SET payload=NULL WHERE channel={group} AND rowid<{turn}
-                    AND heard_at IS NOT NULL AND answer_id IS NULL AND payload IS NOT NULL"
-                )
-                .update()
-                .await?;
+                clear_turns(tx, &group, turn).await?;
             }
             Ok(())
         })
         .await?;
     }
     Ok(true)
+}
+
+async fn clear_turns(tx: &mut db::Transaction<'_>, group: &str, turn: i64) -> Result<()> {
+    db::query!(
+        tx,
+        "UPDATE home_notices SET payload=NULL WHERE channel={group} AND rowid<{turn}
+         AND heard_at IS NOT NULL AND answer_id IS NULL AND payload IS NOT NULL"
+    )
+    .update()
+    .await?;
+    Ok(())
 }
