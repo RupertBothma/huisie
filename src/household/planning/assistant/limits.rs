@@ -241,6 +241,13 @@ pub(super) async fn preview(
     request: &Help,
 ) -> Result<Option<Answer>> {
     let Some(line) = lines.last() else { return Ok(None) };
+    let confirms_fee = line.prices.is_empty()
+        && d.limits.as_ref().is_some_and(|p| p.inclusion)
+        && !line.has(&["forecast", "prognose", "voorspelling"])
+        && costs::confirmed_extra(line).is_some();
+    if !confirms_fee && line.has(&["included in the"]) {
+        return Ok(None);
+    }
     if matches!(
         request,
         Help::Explore { .. }
@@ -251,7 +258,6 @@ pub(super) async fn preview(
                 topic: intake::conversation::Topic::CalendarChange
             }
     ) || line.has(&[
-        "included in the",
         "per month",
         "each month",
         "every month",
@@ -279,7 +285,14 @@ pub(super) async fn preview(
         Help::Terms { facts } if facts.len() <= 16 => facts.as_slice(),
         _ => &[],
     };
+    let balance = matches!(
+        request,
+        Help::Lookup {
+            topic: Lookup::SpendingRoom
+        }
+    );
     if line.prices.is_empty()
+        && !(confirms_fee && balance)
         && matches!(
             request,
             Help::Bill { .. } | Help::Lookup { .. } | Help::Dates { .. } | Help::Status { .. }
@@ -331,6 +344,7 @@ pub(super) async fn preview(
                 "net vir die",
             ]));
     let relevant = rescope
+        || confirms_fee && known.is_some()
         || known.is_some_and(|p| p.rate_follow_up(line))
         || known.is_some()
             && (!line.prices.is_empty()

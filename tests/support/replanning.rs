@@ -701,6 +701,24 @@ async fn asking_about_an_extra_does_not_confirm_it() -> Result<()> {
             )
             .await?;
         }
+        for (answer, expected) in [
+            ("I checked. Parking is already included. What does that leave us this month?", &["€79", "€61", "!€140", "!€93"][..]),
+            ("Parking is extra. What does that leave us?", &["€93", "€47", "!€140"]),
+            ("It's included in the price. What's left?", &["€79", "€61", "!€140"]),
+        ] {
+            decision(
+                &app,
+                &[
+                    (
+                        "The quote says €79 for dinner and mentions €14 for parking. I'm not sure whether parking is included.",
+                        json!({"costs":{"action":"included","items":["dinner","parking"]}}),
+                        &["€79", "€93", "?"],
+                    ),
+                    (answer, json!({"lookup":{"topic":"spending_room"}}), expected),
+                ],
+            )
+            .await?;
+        }
         Ok(())
     })
     .await
@@ -909,14 +927,18 @@ async fn give_one_remaining_balance_and_the_next_payday() -> Result<()> {
     app.scope(async || -> Result<()> {
         start(&app)?;
         let _http = client::fake().prevent_stray_requests();
+        let reading = |intent, also| Participation {
+            moment: Moment::Answer,
+            source: 0,
+            language: None,
+            request: Some(serde_json::from_value(intent).unwrap()),
+            also,
+        };
+        let questions = Some(vec![Lookup::SpendingRoom, Lookup::Payday]);
         let _model = ConversationAgent::fake()
-            .reply(Participation {
-                moment: Moment::Answer,
-                source: 0,
-                language: None,
-                request: Some(serde_json::from_value(purchase_reading("lamp", 9500, "€95"))?),
-                also: Some(vec![Lookup::SpendingRoom, Lookup::Payday]),
-            })
+            .reply(reading(purchase_reading("lamp", 9500, "€95"), questions.clone()))
+            .reply(reading(json!({"costs":{"action":"included","items":["lamp","shipping"]}}), None))
+            .reply(reading(json!({"costs":{"action":"included","items":["shipping"]}}), questions))
             .prevent_stray_prompts();
         let guest = open(&app).await;
         let reply = send(
@@ -930,6 +952,11 @@ async fn give_one_remaining_balance_and_the_next_payday() -> Result<()> {
             text.contains("€45") && text.contains("25 January") && !text.contains("€140"),
             "{reply}"
         );
+        let other = open(&app).await;
+        send(&app, &other, json!({"text":"The lamp is €95. There is €4 shipping but I'm not sure whether it's included."})).await;
+        let reply = send(&app, &other, json!({"text":"Shipping is already included. What does that leave us, and when is payday?"})).await;
+        let text = reply["text"].as_str().unwrap();
+        assert!(text.contains("€45") && text.contains("25 January") && !text.contains("€140"), "{reply}");
         Ok(())
     })
     .await

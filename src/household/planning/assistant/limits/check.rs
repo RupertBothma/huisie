@@ -351,7 +351,7 @@ impl Plan {
                 );
             }
         }
-        if self.inclusion && low <= ceiling && high > ceiling {
+        if self.inclusion && low != high {
             let item = lang.amount(high - low);
             parts.push(say!(
                 lang,

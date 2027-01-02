@@ -1532,6 +1532,9 @@ async fn conversation(
         also.retain(|topic| *topic != Lookup::SpendingRoom);
         include_time(answer, scope, id, request, aside, lang, &lines).await?
     } else if let Some(answer) = limits::preview(&scope, id, &lines, &d, aside.as_ref(), &request).await? {
+        if costs::confirmed_extra(line).is_some() {
+            also.retain(|topic| *topic != Lookup::SpendingRoom);
+        }
         include_time(answer, scope, id, request, aside, lang, &lines).await?
     } else if let Some(answer) = status::preview(&scope, id, line, &d, &request).await? {
         also.retain(|topic| *topic != Lookup::Goals);
