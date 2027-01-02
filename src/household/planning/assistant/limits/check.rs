@@ -20,12 +20,21 @@ impl Term {
         let delta = lang.amount((term.amount - subtotal).abs());
         let note = if term.role == Below && subtotal >= term.amount {
             let bound = lang.amount(limit);
-            say!(
-                lang,
-                "Needs to be below {cap}. {bound} at most.",
-                "Moet onder {cap} blijven. Maximaal {bound}.",
-                "Moet onder {cap} bly. Hoogstens {bound}."
-            )
+            if subtotal == term.amount {
+                say!(
+                    lang,
+                    "Needs to be below {cap}. {bound} at most.",
+                    "Moet onder {cap} blijven. Maximaal {bound}.",
+                    "Moet onder {cap} bly. Hoogstens {bound}."
+                )
+            } else {
+                say!(
+                    lang,
+                    "{delta} over {cap}. To stay below it, spend at most {bound}.",
+                    "{delta} boven {cap}. Blijf eronder met maximaal {bound}.",
+                    "{delta} bo {cap}. Bly daaronder met hoogstens {bound}."
+                )
+            }
         } else if subtotal > term.amount {
             say!(
                 lang,
@@ -86,7 +95,13 @@ impl Term {
     }
 }
 impl Plan {
-    fn bounds(&self, subject: Subject) -> Option<(i64, i64)> {
+    pub(super) fn quoted_total(&self) -> Option<i64> {
+        let (low, high) = self.bounds(Subject::Whole)?;
+        (low == high && self.unit.is_none() && self.missing_rate.is_none() && self.missing.is_none() && !self.inclusion)
+            .then_some(low)
+    }
+
+    pub(super) fn bounds(&self, subject: Subject) -> Option<(i64, i64)> {
         let mut low = 0i64;
         let mut high = 0i64;
         let mut range = (0, 0);
@@ -138,12 +153,30 @@ impl Plan {
         }
         None
     }
-    pub(super) async fn check(&self, scope: &Scope, lang: Language, ask_max: bool) -> Result<Answer> {
+    pub(in crate::household::planning::assistant) async fn check(
+        &self,
+        scope: &Scope,
+        lang: Language,
+        ask_max: bool,
+    ) -> Result<Answer> {
         if let Some(unit) = self.unit {
             let each = lang.amount(unit.amount);
+            let group = match unit.rate.map(|rate| rate.group) {
+                Some(Group::Adults) => Some(lang.pick("adults", "volwassenen", "volwassenes")),
+                Some(Group::Children) => Some(lang.pick("children", "kinderen", "kinders")),
+                _ => None,
+            };
+            if let Some(group) = group {
+                return Ok(plain(say!(
+                    lang,
+                    "How many {group} need tickets at {each} each?",
+                    "Hoeveel {group} hebben een kaartje van {each} nodig?",
+                    "Hoeveel {group} het ’n kaartjie van {each} nodig?"
+                )));
+            }
             return Ok(plain(say!(
                 lang,
-                "How many people at {each} each, or what’s the total?",
+                "How many people at {each} each, or what’s the full price?",
                 "Voor hoeveel personen à {each}, of wat is het totaal?",
                 "Vir hoeveel mense teen {each} elk, of wat is die totaal?"
             )));
@@ -183,6 +216,26 @@ impl Plan {
         let (Some(max), Some(left), Some(room)) = (check.maximum, check.left, check.headroom) else {
             return Ok(plain(check.message));
         };
+        if let Some((group, count)) = self.missing_rate {
+            let label = match group {
+                Group::Adults => lang.pick("adult", "volwassene", "volwassene"),
+                _ => lang.pick("child", "kind", "kind"),
+            };
+            let ceiling = limits
+                .iter()
+                .filter(|t| {
+                    matches!(t.role, Maximum | Below) && matches!(t.subject, Subject::Whole | Subject::Admission)
+                })
+                .map(|t| t.amount - i64::from(t.role == Below))
+                .fold(max, i64::min);
+            let spare = lang.amount((ceiling - high).max(0));
+            return Ok(plain(say!(
+                lang,
+                "What’s the price per {label}? For {count} together there’s up to {spare} left today.",
+                "Wat kost het per {label}? Voor {count} samen is er vandaag nog maximaal {spare}.",
+                "Wat kos dit per {label}? Vir {count} saam is daar vandag hoogstens {spare} oor."
+            )));
+        }
         let names = scope.names().await?;
         let shared = limits.iter().any(|t| t.actor != limits[0].actor);
         let mut parts = vec![];
@@ -230,7 +283,14 @@ impl Plan {
         }
         let (total, available) = (lang.amount(high), lang.amount(left));
         let mut answer = plain("");
-        if high > max {
+        if high > max
+            && matches!(limits.as_slice(), [t] if t.subject==Subject::Whole && t.amount==max && t.role!=ExtraBuffer && t.role!=Target)
+        {
+            let when = lang.pick("Today", "Vandaag", "Vandag");
+            if let Some(first) = parts.first_mut() {
+                first.insert_str(0, &format!("{when} · "));
+            }
+        } else if high > max {
             let (limit, short) = (lang.amount(max), lang.amount(high - max));
             parts.push(say!(
                 lang,
@@ -318,6 +378,9 @@ impl Plan {
                     "Vir {item} is daar bo en behalwe {total} nog {spare}."
                 ),
             );
+        }
+        if let Some(math) = self.breakdown(lang) {
+            parts.insert(0, math);
         }
         answer.text = parts.join("\n");
         answer.useful_warning = blocked || low > max;

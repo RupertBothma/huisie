@@ -237,64 +237,6 @@ fn conditional(p: &Price) -> bool {
     )
 }
 
-pub(super) fn quantity(line: &Line, p: &Price) -> Option<i64> {
-    if !has(
-        &p.after.replace("each way", ""),
-        &[
-            "each",
-            "per person",
-            "a person",
-            "per head",
-            "a head",
-            "apiece",
-            "per persoon",
-            "elk",
-            "per ticket",
-            "per adult",
-            "per guest",
-            "per seat",
-        ],
-    ) && !p.before.ends_with("each is")
-    {
-        return Some(1);
-    }
-    headcount(line)
-}
-
-pub(super) fn headcount(line: &Line) -> Option<i64> {
-    let tokens: Vec<_> = line
-        .text
-        .split_whitespace()
-        .map(|w| w.trim_matches([',', '.', '!', '?']))
-        .collect();
-    let mut count = None;
-    for (i, pair) in tokens.windows(2).enumerate() {
-        if (matches!(
-            pair[1],
-            "tickets"
-                | "kaartjes"
-                | "kaartjies"
-                | "people"
-                | "personen"
-                | "mense"
-                | "adults"
-                | "guests"
-                | "seats"
-                | "volwassenen"
-                | "volwassenes"
-        ) || pair[1] == "of" && matches!(tokens.get(i + 2), Some(&"us" | &"them"))
-            || tokens.get(i + 2) == Some(&"tickets"))
-            && let Some(n) = intake::cardinal(pair[0])
-        {
-            if !(1..=24).contains(&n) || count.is_some_and(|other| other != n) {
-                return None;
-            }
-            count = Some(n)
-        }
-    }
-    count.or(line.two.then_some(2))
-}
-
 pub(super) fn hint<'a>(facts: &'a [PriceFact], i: usize, line: &Line, p: &Price) -> Option<&'a PriceFact> {
     let mut found = facts.iter().filter(|f| {
         f.source == i && !f.evidence.is_empty() && f.evidence.len() <= 300 && {
@@ -358,14 +300,14 @@ pub(super) fn unpriced(line: &Line) -> Option<Fare> {
 }
 
 pub(super) fn needs_plan(line: &Line, hints: &[PriceFact], i: usize) -> bool {
-    estimate(line)
+    units::needed(line)
+        || estimate(line)
         || unclear_extra(line)
         || contains_extra(line)
         || unpriced(line).is_some()
         || line.prices.iter().any(|p| {
             boundary(p).is_some_and(is_limit)
                 || conditional(p)
-                || quantity(line, p).is_some_and(|n| n > 2)
                 || hint(hints, i, line, p).is_some_and(|f| f.role != Cost)
         })
 }
@@ -424,10 +366,14 @@ impl Plan {
         let included = contains_extra(line);
         let mut current: Vec<Term> = vec![];
         if let Some(unit) = self.unit {
-            if line.prices.is_empty() {
+            if line.prices.is_empty() || costs::adding(line) || line.has(&["plus "]) {
                 if let Some(count) = headcount(line) {
                     let amount = unit.amount.checked_mul(count).filter(|n| price(*n))?;
-                    current.push(Term { amount, ..unit });
+                    current.push(Term {
+                        amount,
+                        rate: unit.rate.map(|r| r.with_count(count)),
+                        ..unit
+                    });
                     self.unit = None;
                 }
             } else if line.has(&[
@@ -520,7 +466,12 @@ impl Plan {
             if role == ExtraBuffer || (item == Subject::Other && is_limit(role)) {
                 item = Subject::Whole
             }
-            let Some(quantity) = (if is_quote(role) { quantity(line, p) } else { Some(1) }) else {
+            let rate = if is_quote(role) {
+                Rate::read(line, p, hinted)?
+            } else {
+                None
+            };
+            if rate.is_some_and(Rate::pending) {
                 if role != Cost || self.unit.is_some() {
                     return None;
                 }
@@ -529,15 +480,20 @@ impl Plan {
                     subject: item,
                     role,
                     amount: p.cents,
+                    rate,
                 });
                 continue;
+            }
+            let amount = match rate {
+                Some(r) => r.amount()?,
+                None => p.cents,
             };
-            let amount = p.cents.checked_mul(quantity).filter(|n| price(*n))?;
             current.push(Term {
                 actor: line.actor,
                 subject: item,
                 role,
                 amount,
+                rate,
             });
         }
         if range && let [low, high] = current.as_mut_slice() {
@@ -594,6 +550,10 @@ impl Plan {
             return None;
         }
 
+        if self.revise_rates(line)? {
+            return Some(());
+        }
+        let resolving_unit = self.unit.is_some() && headcount(line).is_some();
         self.resolve_extras(line);
         let ambiguous = unclear_extra(line);
         let mut current = self.prices(line, index, hints, ambiguous)?;
@@ -621,6 +581,7 @@ impl Plan {
             expense.subject = kind;
         }
         let replacing = !fare
+            && !resolving_unit
             && current.iter().any(|term| is_quote(term.role))
             && !costs::adding(line)
             && !line.has(&[
@@ -652,6 +613,7 @@ impl Plan {
             }
             self.terms.push(term);
         }
+        self.pending_group(line)?;
         (self.terms.len() <= 16).then_some(())
     }
 }

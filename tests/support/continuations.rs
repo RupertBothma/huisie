@@ -655,3 +655,89 @@ async fn asking_for_an_item_ceiling_is_not_a_reprice_or_a_generic_explanation() 
     })
     .await
 }
+
+#[laravel::test]
+async fn a_restated_price_is_not_an_extra_even_when_the_model_says_add() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = setup(&dir).await;
+    app.scope(async || -> Result<()> {
+        app.travel_to("2027-01-01T14:35:00Z".parse::<laravel::time::Timestamp>()?);
+        let _http = client::fake().prevent_stray_requests();
+        let show = "We need to pay €64 for the theatre, €33 to park and €12 booking costs. Could we do that?";
+        let correction = "Hang on, parking is €20 and there’s no booking fee after all. Where does that put us?";
+        for change in [replace(2, 1, "parking"), add(1, "parking")] {
+            decision(
+                &app,
+                &[
+                    (show, list(&["theatre", "park", "booking costs"]), &["€109", "€9 below"]),
+                    (
+                        correction,
+                        edit(&[change, remove(3, "booking fee")]),
+                        &["€84", "€56", "!€117"],
+                    ),
+                ],
+            )
+            .await?;
+        }
+        decision(
+            &app,
+            &[
+                (
+                    "€42 tickets and €32 sitter. Can we go?",
+                    list(&["tickets", "sitter"]),
+                    &["€74"],
+                ),
+                ("The sitter now costs €23.", edit(&[add(1, "sitter")]), &["€65", "!€97"]),
+            ],
+        )
+        .await?;
+        let parking = edit(&[add(1, "parking")]);
+        decision(
+            &app,
+            &[
+                (
+                    "€36 tickets and €18 parking. Can we go?",
+                    list(&["tickets", "parking"]),
+                    &["€54"],
+                ),
+                (
+                    "Extra parking is €12 for the other car.",
+                    parking.clone(),
+                    &["€66", "!€48 in total"],
+                ),
+            ],
+        )
+        .await?;
+        decision(
+            &app,
+            &[
+                (
+                    "€39 for the park and €12 lunch. Could we go?",
+                    list(&["park", "lunch"]),
+                    &["€51"],
+                ),
+                ("Parking is €20.", parking.clone(), &["€71", "!€32 in total"]),
+            ],
+        )
+        .await?;
+        decision(
+            &app,
+            &[
+                (
+                    "It’s €30 day parking and €25 night parking. Is that OK?",
+                    list(&["day parking", "night parking"]),
+                    &["€55"],
+                ),
+                (
+                    "Actually parking is €12.",
+                    parking,
+                    &["day parking", "night parking", "?", "!€67"],
+                ),
+                ("Night parking.", Value::Null, &["€42"]),
+            ],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}

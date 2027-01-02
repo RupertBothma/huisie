@@ -16,15 +16,15 @@ We can try a new priority on the [shared Kanban board](https://rupertbothma.gith
 
 Try **“Are we free on Friday?”** as a voice note, or type a question of your own. The web chat runs the household agent with fictional finances and events. You can play both partners. No Telegram account needed.
 
-**New in [1.3 · What works for both of us?](docs/production.md#plan-within-your-limits)**
+**New in [1.4 · Can we change one thing and keep the rest?](docs/production.md#change-one-detail)**
 
-> **Pip** · A 95-minute lunch on Sunday between noon and 3 pm is €82, payable today.
+> **Pip** · Two adults at €32 each, three children at €12 each and a €6 booking fee. Can we stay under €100?
 >
-> **Mo** · It’s 20 minutes each way and our lunch limit is €70. Does that work?
+> **Mo** · One child can’t come. Two adults and two kids now. What’s the total?
 
-With brunch ending at 13:00, you’d get back at **15:15** and go **€12 over**. Huisie works out what you can change. You have **80 minutes** for lunch and **€70** to spend.
+Huisie shows the calculation. **2 × €32 + 3 × €12 + €6 = €106**. With one fewer child, it’s **€94**. The fee counts once. In the fictional demo, that leaves **€46** for the month.
 
-Try **“They have a €68 menu that takes an hour.”** In this fictional example, you’d be back at **14:40** with **€72** left this month. Either partner can change one detail, compare options or ask what you left open. A conversation alone never approves a plan.
+Compare several options, ask about payday in the same message or return to an earlier check by name. When you’re still looking for ideas, try **“Two date ideas at home under €20, no cooking.”** Either partner can ask for different suggestions. Choosing one opens a preview. Saving it takes a separate tap.
 
 **[Check the whole plan](docs/production.md#check-the-whole-plan)**
 
@@ -34,7 +34,7 @@ Try **“They have a €68 menu that takes an hour.”** In this fictional examp
 >
 > **Pip** · And €25 for the taxi home. Does the whole night fit?
 
-Huisie checks all €110 against your monthly allowance and the lowest balance before payday. Either partner can ask **“What if we walk home instead?”** to check the €85 version. Try a time window, compare two prices, or see how a new monthly cost affects your savings.
+Huisie checks all €110 against your monthly allowance and the lowest balance before payday. Either partner can ask **“What if we walk home instead?”** to check the €85 version. Try a time window, compare prices, or see how a new monthly cost affects your savings.
 
 **Pick up where you left off**
 
@@ -174,7 +174,7 @@ python3 -B -Werror -m unittest discover -s deploy
 cargo build --locked --release
 ```
 
-The [chat tests](tests/playground.rs) replay 78 fictional conversations through the real planner. CI scripts the model replies for six runs of seven partner conversations, [20 reference checks and 16 multi-item edits](tests/support/terra.rs). Each turn checks the speaker, reply and unchanged board.
+The [chat tests](tests/playground.rs) replay 78 fictional conversations through the real planner. CI scripts the model replies for six runs of seven partner conversations, [20 reference checks and 16 multi-item edits](tests/support/terra.rs). Each turn checks the speaker, reply and unchanged board. The 1.4 checks also cover [separate ticket rates, interrupted plans and ideas](tests/support/decisions.rs) and [time changes, refunds and instalments](tests/support/replanning.rs).
 
 Before a release, you can rerun those same cases with GPT‑6.1 Terra on low reasoning. This uses a paid account with model access. Set `HUISIE_TERRA_EVAL_KEY` privately for that process only. The test uses a temporary database and prints one JSON record per turn. Review any missing or unexpected phrases alongside the full replies.
 

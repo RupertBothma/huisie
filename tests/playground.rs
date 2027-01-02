@@ -4,8 +4,12 @@ use serde_json::{Value, json};
 #[path = "support/authkit.rs"]
 #[allow(dead_code)]
 mod authkit;
+#[path = "support/decisions.rs"]
+mod decisions;
 #[path = "support/household_choices.rs"]
 mod household_choices;
+#[path = "support/replanning.rs"]
+mod replanning;
 #[path = "support/terra.rs"]
 mod terra;
 

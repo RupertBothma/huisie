@@ -7,6 +7,8 @@ pub(super) enum Projection {
     Goal {
         goal: i64,
         extra: i64,
+        #[serde(default)]
+        cut: i64,
     },
     Monthly {
         amount: i64,
@@ -157,7 +159,7 @@ impl Projection {
             )
         }
         match &self {
-            Self::Goal { goal, extra } => {
+            Self::Goal { goal, extra, cut } => {
                 let Some(card) = l
                     .state
                     .cards
@@ -193,6 +195,21 @@ impl Projection {
                 }
                 let result = if *extra == 0 {
                     forecast::baseline(&l.state)
+                } else if *cut > 0 {
+                    let mut trial = l.state.clone();
+                    let Some(profile) = trial.profile.as_mut().filter(|p| p.essentials >= *cut) else {
+                        return Ok(missing(lang));
+                    };
+                    profile.essentials -= *cut;
+                    let saving = lang.amount(*cut);
+                    lines.push(say!(
+                        lang,
+                        "With {saving} less regular spending each month, keeping your cushion.",
+                        "Met {saving} minder vaste uitgaven per maand en dezelfde buffer.",
+                        "Met {saving} minder gewone uitgawes per maand en dieselfde buffer."
+                    ));
+                    rule.monthly = rate;
+                    forecast::compare(&trial, &Edit::Fund { rule }).map(|trial| trial.after)
                 } else {
                     rule.monthly = rate;
                     l.trial(&Edit::Fund { rule }).map(|trial| trial.after)
@@ -239,6 +256,7 @@ impl Projection {
                     }
                     lines.push(problem);
                     if *extra > 0
+                        && *cut == 0
                         && plan.missing.is_none()
                         && let Some(suggestion) = adjustment(l, &card.rule, rate, lang, repair)
                     {
@@ -362,11 +380,28 @@ impl Projection {
                             "That’s {gap} over this month’s allowance.",
                             "Dat is {gap} boven het maandbudget.",
                             "Dit is {gap} oor dié maand se perk."
-                        ))
+                        ));
+                        if let Some(warning) = issue(&after, lang) {
+                            lines.push(warning);
+                        }
                     } else if l.state.available().is_none() {
                         return Ok(missing(lang));
                     } else {
-                        lines.push(check(l, &after, lang))
+                        lines.push(check(l, &after, lang));
+                        if let Some((low, profile)) = after.low.zip(l.state.profile.as_ref())
+                            && low >= profile.floor
+                            && after.blocked.is_none()
+                            && after.missing.is_none()
+                        {
+                            let gap = lang.amount(low - profile.floor);
+                            let when = date(lang, &after.low_date);
+                            lines.push(say!(
+                                lang,
+                                "Lowest balance · {gap} above the cash minimum on {when}.",
+                                "Laagste saldo · {gap} boven de ondergrens op {when}.",
+                                "Laagste saldo · {gap} bo die minimum op {when}."
+                            ));
+                        }
                     }
                 }
             }
@@ -387,6 +422,126 @@ impl Projection {
 }
 
 // Preserve the full price even when just the next payment was mentioned by the agent.
+pub(super) async fn photo_split(scope: &Scope, id: i64, lang: Language, request: &Help) -> Result<Option<Answer>> {
+    let Help::Plan { question: q, checks } = request else {
+        return Ok(None);
+    };
+    let (Ask::Afford, Some(total), Some(deposit)) = (q.ask, q.amount, q.deposit) else {
+        return Ok(None);
+    };
+    if !price(total)
+        || !price(deposit)
+        || deposit >= total
+        || q.travel_start.is_some()
+        || q.travel_end.is_some()
+        || !checks.uncertain.is_empty()
+        || !checks.missing.is_empty()
+    {
+        return Ok(None);
+    }
+    let ledger = ledger::read(scope).await?;
+    let today = day(&ledger.state.today).map_err(|_| unavailable())?;
+    // The total and deposit have already passed quote::check_plan. Match each date separately.
+    let verified = |date: &Option<String>| {
+        let date = date.as_ref()?;
+        checks
+            .evidence
+            .iter()
+            .any(|span| {
+                span.field == intake::Field::Date
+                    && span.source.unwrap_or(0) == 0
+                    && intake::payment_day(&span.text.to_lowercase(), today).is_some_and(|d| d.to_string() == *date)
+            })
+            .then(|| date.clone())
+    };
+    let first = verified(&q.deposit_by);
+    let mut last = verified(&q.deadline);
+    if matches!((&first,&last),(Some(a),Some(b)) if a>b) {
+        last = None;
+    }
+    let trial = Projection::Split {
+        total,
+        dates: vec![(deposit, first), (total - deposit, last)],
+    };
+    let mut answer = trial.render(&ledger, id, lang, false, false)?;
+    answer.text.insert_str(
+        0,
+        lang.pick(
+            "Check the figures from the screenshot.\n",
+            "Controleer de bedragen uit de afbeelding.\n",
+            "Gaan die bedrae op die skermgreep na.\n",
+        ),
+    );
+    Ok(Some(answer))
+}
+
+// Keep the date next to its own amount, even when the next clause puts the date first.
+fn due_date(p: &intake::prices::Price, first: bool, today: Date) -> Option<Date> {
+    let parse = |phrase: &str| {
+        let words = phrase
+            .split_whitespace()
+            .map(|word| {
+                let word = word.trim_matches(['.', ',', '?']);
+                for suffix in ["th", "st", "nd", "rd"] {
+                    if let Some(number) = word
+                        .strip_suffix(suffix)
+                        .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                    {
+                        return number;
+                    }
+                }
+                word
+            })
+            .filter(|w| *w != "of")
+            .collect::<Vec<_>>()
+            .join(" ");
+        intake::payment_day(&words, today)
+    };
+    let separators = [". ", "; ", ", ", " and ", " en ", " but "];
+    let end = separators
+        .iter()
+        .filter_map(|s| p.after.find(s))
+        .min()
+        .unwrap_or(p.after.len());
+    let start = separators
+        .iter()
+        .filter_map(|s| p.before.rfind(s).map(|pos| pos + s.len()))
+        .max();
+    let before = if first || start.is_some() {
+        parse(&p.before[start.unwrap_or(0)..])
+    } else {
+        None
+    };
+    let after = parse(&p.after[..end]);
+    match (before, after) {
+        (Some(a), Some(b)) if a != b => None,
+        _ => before.or(after),
+    }
+}
+
+fn revise_payments(line: &Line, dates: &[(i64, Option<String>)], today: Date) -> Option<Projection> {
+    let mut next = dates.to_vec();
+    let mut changed = Vec::new();
+    for (i, p) in line.prices.iter().enumerate() {
+        let day = due_date(p, i == 0, today)?.to_string();
+        let mut matches = dates
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, date))| date.as_ref() == Some(&day));
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() || changed.contains(&index) {
+            return None;
+        }
+        next[index].0 = p.cents;
+        changed.push(index);
+    }
+    let total = next
+        .iter()
+        .try_fold(0i64, |sum, (amount, _)| sum.checked_add(*amount))
+        .filter(|n| price(*n))?;
+    Some(Projection::Split { total, dates: next })
+}
+
 fn split(line: &Line, d: &Discussion, today: Date) -> std::result::Result<Projection, String> {
     let lang = d.language;
     let clarify = || {
@@ -442,18 +597,37 @@ fn split(line: &Line, d: &Discussion, today: Date) -> std::result::Result<Projec
             || prices[0].after.starts_with("totaal")
             || prices[0].before.ends_with("total")
             || prices.len() > 2 && prices[0].cents == prices[1..].iter().map(|p| p.cents).sum::<i64>();
-        total = if has_total {
-            prices[0].cents
-        } else {
-            previous.ok_or_else(clarify)?
-        };
-        for price in &prices[usize::from(has_total)..] {
-            let when = intake::payment_day(&price.after, today);
+
+        for (i, price) in prices[usize::from(has_total)..].iter().enumerate() {
+            let when = due_date(price, i == 0 && !has_total, today);
             dates.push((price.cents, when.map(|d| d.to_string())));
         }
         if dates.len() < 2 {
             return Err(clarify());
         }
+        total = if has_total {
+            prices[0].cents
+        } else if let Some(previous) = previous {
+            previous
+        } else if dates.iter().all(|(_, date)| date.is_some())
+            && !line.has(&[
+                "total price",
+                "including",
+                "incl.",
+                "per person",
+                " each ",
+                "extra fee",
+                " or ",
+            ])
+        {
+            dates
+                .iter()
+                .try_fold(0i64, |sum, (amount, _)| sum.checked_add(*amount))
+                .filter(|n| price(*n))
+                .ok_or_else(clarify)?
+        } else {
+            return Err(clarify());
+        };
     }
     let sum = dates.iter().map(|(value, _)| *value).sum::<i64>();
     if sum != total {
@@ -610,6 +784,31 @@ pub(super) async fn preview(
             "wat moet",
         ]);
     let show = |p: Projection| p.render(&l, id, lang, changed, repair).map(Some);
+    if let Some(Projection::Split { dates, .. }) = prior
+        && !line.prices.is_empty()
+        && !monthly
+        && (follow || line.has(&["changed to", "actually", "make that", "gewijzigd", "verander"]))
+        && !line.has(&[
+            " in total",
+            "total price",
+            "split the",
+            "extra ",
+            "additional ",
+            " more",
+            " less",
+            "instead of",
+            " or ",
+        ])
+    {
+        if let Some(updated) = revise_payments(line, dates, today) {
+            return show(updated);
+        }
+        return Ok(Some(plain(lang.pick(
+            "Which payment should change? Give its date and the new amount.",
+            "Welke betaling verandert? Geef de datum en het nieuwe bedrag.",
+            "Watter betaling verander? Gee die datum en die nuwe bedrag.",
+        ))));
+    }
     if payment {
         return match split(line, d, today) {
             Ok(trial) => show(trial),
@@ -645,10 +844,11 @@ pub(super) async fn preview(
             )
         {
             match prior {
-                Projection::Goal { goal, extra } if *extra > 0 || line.has(&["more", "extra", "meer"]) => {
+                Projection::Goal { goal, extra, cut } if *extra > 0 || line.has(&["more", "extra", "meer"]) => {
                     return show(Projection::Goal {
                         goal: *goal,
                         extra: new.cents,
+                        cut: *cut,
                     });
                 }
                 Projection::Monthly { first, offset, .. } if !line.has(&["more", "extra", "meer"]) => {
@@ -668,6 +868,20 @@ pub(super) async fn preview(
             }
         }
         match prior {
+            Projection::Goal { goal, extra, .. }
+                if *extra > 0
+                    && monthly
+                    && line.has(&["cut ", "less ", "reduce ", "minder "])
+                    && line.has(&["regular spending", "expenses", "uitgaven", "uitgawes"]) =>
+            {
+                if let [cut] = line.prices.as_slice() {
+                    return show(Projection::Goal {
+                        goal: *goal,
+                        extra: *extra,
+                        cut: cut.cents,
+                    });
+                }
+            }
             Projection::Monthly { amount, first, offset } => {
                 if let [cut] = line.prices.as_slice()
                     && line.has(&["cut ", "less ", "reduce ", "minder "])
@@ -742,6 +956,9 @@ pub(super) async fn preview(
                 "save more",
                 "save €",
                 "save an extra",
+                "put another",
+                "put an extra",
+                "nog eens",
                 "meer spaar",
                 "meer sparen",
             ]) =>
@@ -752,15 +969,24 @@ pub(super) async fn preview(
     });
     if let Some(goal) = goal {
         if line.prices.is_empty() && named {
-            return show(Projection::Goal { goal, extra: 0 });
+            return show(Projection::Goal { goal, extra: 0, cut: 0 });
         }
         if let [amount] = line.prices.as_slice()
             && monthly
         {
-            if line.has(&["more", "extra", "increase by", "meer", "verhoog met"]) {
+            if line.has(&[
+                "more",
+                "extra",
+                "increase by",
+                "meer",
+                "verhoog met",
+                "put another",
+                "nog eens",
+            ]) {
                 return show(Projection::Goal {
                     goal,
                     extra: amount.cents,
+                    cut: 0,
                 });
             }
             return Ok(Some(plain(lang.pick(

@@ -1,13 +1,15 @@
 //! Constraints on a quote are never debits. Keep the speaker and the scope local to the preview.
 mod check;
 mod terms;
+mod units;
 use super::*;
 use Role::*;
 use intake::{
     conversation::{PriceFact, Role, Subject, normalized},
     prices::{Line, Partial, Price},
 };
-use terms::{boundary, headcount, hint, needs_plan, quantity, subject, unpriced};
+use terms::{boundary, hint, needs_plan, subject, unpriced};
+use units::{Group, Rate, headcount};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Term {
@@ -15,10 +17,14 @@ struct Term {
     subject: Subject,
     role: Role,
     amount: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rate: Option<Rate>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Plan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
     terms: Vec<Term>,
     #[serde(default)]
     missing: Option<Fare>,
@@ -28,8 +34,10 @@ pub(super) struct Plan {
     needs_limit: bool,
     #[serde(default)]
     unit: Option<Term>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing_rate: Option<(Group, i64)>,
     #[serde(default)]
-    window: Option<slots::Search>,
+    pub(super) window: Option<slots::Search>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -47,16 +55,22 @@ fn is_limit(role: Role) -> bool {
 }
 
 impl Plan {
+    pub(super) fn awaiting_count(&self) -> bool {
+        self.unit.is_some()
+    }
+
     pub(super) fn from_list<'a>(items: impl Iterator<Item = (i64, &'a str, i64)>, ceilings: &[(i64, i64)]) -> Self {
         let terms = items
             .map(|(actor, name, amount)| Term {
                 actor,
+                rate: None,
                 subject: subject(&name.to_lowercase()),
                 amount,
                 role: Cost,
             })
             .chain(ceilings.iter().map(|&(actor, amount)| Term {
                 actor,
+                rate: None,
                 subject: Subject::Whole,
                 amount,
                 role: Maximum,
@@ -85,7 +99,13 @@ impl Plan {
 
     // Only quoted line items and hard limits on the entire list can move into an editable preview.
     fn itemised(&self, line: &Line, id: i64, previous: Option<&Basket>, request: &Help) -> Option<Basket> {
-        if self.unit.is_some() || self.needs_limit || self.missing.is_some() || line.prices.is_empty() {
+        if self.unit.is_some()
+            || self.missing_rate.is_some()
+            || self.terms.iter().any(|t| t.rate.is_some())
+            || self.needs_limit
+            || self.missing.is_some()
+            || line.prices.is_empty()
+        {
             return None;
         }
         let offset = self.terms.len().checked_sub(line.prices.len())?;
@@ -113,10 +133,12 @@ impl Plan {
     }
 }
 
-fn new_topic(line: &Line) -> bool {
+pub(super) fn new_topic(line: &Line) -> bool {
     line.has(&[
         "unrelated",
         "separate question",
+        "separate thing",
+        "different question",
         "new question",
         "different plan",
         "something else",
@@ -202,6 +224,7 @@ fn seed(plan: &mut Plan, d: &Discussion, line: &Line, aside: Option<&Aside>) {
     };
     if let Some((subject, amount)) = seed {
         plan.terms.push(Term {
+            rate: None,
             actor: d.speaker,
             role: Cost,
             subject,
@@ -247,6 +270,11 @@ pub(super) async fn preview(
         return Ok(None);
     }
     let lang = d.language;
+    if matches!(request, Help::Outing(_)) && line.prices.len() == 1 && headcount(line).is_none() && units::needed(line)
+        || d.basket.is_some() && matches!(request, Help::Revise { .. } | Help::PickItem { .. }) && units::needed(line)
+    {
+        return Ok(None);
+    }
     let hints = match request {
         Help::Terms { facts } if facts.len() <= 16 => facts.as_slice(),
         _ => &[],
@@ -259,7 +287,7 @@ pub(super) async fn preview(
         && !d
             .limits
             .as_ref()
-            .is_some_and(|p| p.unit.is_some() && headcount(line).is_some())
+            .is_some_and(|p| (p.unit.is_some() && headcount(line).is_some()) || p.rate_follow_up(line))
         && !line.has(&[
             "minut",
             "each way",
@@ -303,6 +331,7 @@ pub(super) async fn preview(
                 "net vir die",
             ]));
     let relevant = rescope
+        || known.is_some_and(|p| p.rate_follow_up(line))
         || known.is_some()
             && (!line.prices.is_empty()
                 || known.is_some_and(|p| p.unit.is_some() && headcount(line).is_some())
@@ -330,7 +359,7 @@ pub(super) async fn preview(
     let uncounted = d.basket.is_none()
         && line.prices.len() == 1
         && line.has(&["a person", "per adult", "per guest", "per seat"])
-        && quantity(line, &line.prices[0]).is_none();
+        && headcount(line).is_none();
     if !relevant
         && !quote
         && !uncounted
@@ -383,6 +412,30 @@ pub(super) async fn preview(
             plan.missing = unpriced(l).or(plan.missing);
         }
     }
+    if plan.name.is_none() {
+        plan.name = lines.iter().find_map(|l| {
+            [
+                "dinner",
+                "lunch",
+                "breakfast",
+                "brunch",
+                "eten",
+                "diner",
+                "aandete",
+                "meal",
+                "tickets",
+                "concert",
+                "cinema",
+                "museum",
+                "restaurant",
+                "bike",
+                "fiets",
+            ]
+            .into_iter()
+            .find(|word| intake::locate(&l.text, word).is_some())
+            .map(str::to_owned)
+        });
+    }
     if plan.terms.is_empty() && plan.unit.is_none() {
         return Ok(None);
     }
@@ -399,7 +452,45 @@ pub(super) async fn preview(
     }
     let ask_max = subject(&line.text) == Subject::Food && line.has(&["how much", "at most for", "hoeveel"]);
     let mut answer = plan.check(scope, lang, ask_max).await?;
-    if let Some(calendar) = slots::bounded(scope, line, aside, lang).await? {
+    if let Some(before) = known.and_then(Plan::quoted_total)
+        && let Some(after) = plan.quoted_total()
+        && before != after
+        && (line.has(&[
+            "save us",
+            "would we save",
+            "saving",
+            "difference",
+            "how much more",
+            "scheelt",
+            "bespaar",
+            "verskil",
+        ]) || matches!(
+            request,
+            Help::Follow {
+                action: Follow::Compare
+            }
+        ))
+    {
+        let delta = lang.amount((before - after).abs());
+        answer.text.push_str(&if after < before {
+            say!(
+                lang,
+                " That saves {delta}.",
+                " Dat scheelt {delta}.",
+                " Dit spaar {delta}."
+            )
+        } else {
+            say!(
+                lang,
+                " That’s {delta} more.",
+                " Dat is {delta} meer.",
+                " Dit is {delta} meer."
+            )
+        });
+    }
+    if plan.unit.is_none()
+        && let Some(calendar) = slots::bounded(scope, line, aside, lang).await?
+    {
         answer.text = format!("{}\n{}", calendar.text, answer.text);
         if let Some(Aside::Search(window)) = &calendar.aside {
             plan.window = Some(window.clone());

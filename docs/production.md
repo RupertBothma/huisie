@@ -1,4 +1,4 @@
-# Huisie Home 1.3 — What works for both of us?
+# Huisie Home 1.4 — Can we change one thing and keep the rest?
 
 **New household?** [Set up Huisie with your agent](../SETUP.md). The guided installer creates a separate Sprite and an empty household. Return here for your first plan, backups and updates.
 
@@ -38,6 +38,8 @@ Huisie waits for about eight seconds of quiet. Another message restarts the paus
 
 Send `/start` for **Check purchase**, **New idea**, **Plan a trip**, **Calendar**, **Goals**, **Finances** or **Things to decide**. You can pin the menu. Use Telegram’s Reply on a specific preview to choose it when discussing several ideas.
 
+For a screenshot, crop out personal details and keep the currency, total and who it covers visible. If the total is unclear, type the final price for everyone. A quote alone never records spending. If the picture only shows a per-person price and a single booking fee, check the amounts Huisie reads back before giving the headcount. For a holiday, include the full price for everyone and the dates.
+
 ### Things you can say
 
 The web demo and Telegram understand the same planning questions. The web demo uses fictional finances and a separate calendar. In Telegram, either partner can give the total and the other can add the deposit and deadlines. A calendar question in between leaves the quote available for the rest of its 15 minutes.
@@ -52,12 +54,30 @@ The web demo and Telegram understand the same planning questions. The web demo u
 | “Are we free on Sunday from 12:00 to 14:00?” then “Same time Saturday?” | Check the whole two hours on each day. If the time is busy, look for a later opening of the same length that day. |
 | “No deposit after all” | The preview drops the deposit and its due date. The total and final deadline stay the same. |
 | “What could we spend without moving the car?” | For the active trip, Huisie looks for a price that preserves the current goal dates. |
-| “Compare them” or “De goedkopere, graag” | Compare two prices or pick the cheaper option. If a price or date change could fit two trips, choose the destination first. |
+| “Compare them” or “De goedkopere, graag” | Compare the quoted options or pick the cheaper one. If a price or date change could fit two trips, choose the destination first. |
 | “Save both” | Check the prices and tap **Save both options** to save. “Go ahead” can try a clear alternative. It never saves, spends, books or votes. |
 
 “How much do we have left?” checks this month’s personal spending room. Today’s maximum can be lower if a purchase would take cash below your minimum before payday. In the demo, ask when the energy bill is due and whether it is included in the forecast. Questions about real income and bills open **Money** behind sign-in.
 
 Calendar times use Europe/Amsterdam. Giving only a start time checks that minute. Give an end time or a duration to check the full visit. Huisie can check the family calendar without revealing private event titles. It never makes a booking.
+
+### Change one detail
+
+Either partner can correct a price, count or time. The examples below use fictional figures with €100 safe to spend today and €140 left this month. Try each row in a separate chat.
+
+| Start with | Then try | What changes |
+| --- | --- | --- |
+| “Two adults at €32 each, three children at €12 each and a €6 booking fee. Under €100?” | “Two adults and two children now.” | €106 becomes €94. The booking fee counts once. If a count is missing, give it when asked. |
+| “Our dinner limit is €75. The whole meal is €88. Is that within our limit, and when is payday?” | “What if the meal is €68 instead?” | Huisie answers both questions. €13 over becomes €7 under. |
+| “Can we spend €82 on a bike?” | “Separate question. Is a €46 blender OK?” Then “Back to the bike. Add a €25 lock.” | Bike and lock come to €107, which exceeds today’s safe amount by €7. The blender stays separate. |
+| “Should we take the €28 bus, the €41 train or the €65 taxi?” | “The second one.” Then “Add €12 for lunch.” | The train and lunch come to €53. Ask “Compare them” to see the choices again in the same order. |
+| “Two quiet ideas at home under €15, no screens or food.” | “Neither appeals. Could we do something with music instead?” | The new suggestions keep the setting and limit. Choose “the second one” to preview that idea. Tap **Save idea** separately to keep it. |
+
+For a comparison, give up to six separate prices with a name for each one. Include arrival times such as “train home at 18:25” if you want to compare when you’ll get back. Huisie uses the times you supply. It has no live timetable or venue prices.
+
+A discount at checkout lowers what leaves the account today. If the money comes back later, give the full amount due now and when you expect the credit. For instalments, give each amount and due date. Change one by naming its date and new amount. If a number in a voice note is unclear, confirm it before relying on the total. You can also change the start of an outing and keep its duration, or correct just the return travel time. The shared calendar remains read-only.
+
+See [conversation examples](../tests/support/decisions.rs) and [budget and calendar checks](../tests/support/replanning.rs). The hosted demo uses GPT‑6.1 Terra with low reasoning effort. Self-hosters can set `OPENAI_MODEL` for their own installation. When a turn needs interpretation, the planning assistant uses one structured response. Rust checks the quoted inputs, calculates the results and enforces the board’s approval rules.
 
 ### Plan within your limits
 
@@ -128,7 +148,7 @@ A named event such as “after brunch” can be resolved on the fictional calend
 
 This example uses fictional figures. The second partner can answer the missing question, change one figure or switch languages. “Terug na die reis” and “Terug naar de reis” also work. A price by itself can be enough. If Huisie asks what it’s for, type “a purchase” or “a trip” instead of entering it again.
 
-The conversation keeps one interrupted purchase or trip by reference. Returning checks that the original preview still belongs to this chat and hasn’t expired. A side question doesn’t extend those 15 minutes. A fresh calculation uses the current plan. “Start over” clears the conversational focus. Use **Things to decide** for saved trip options.
+Huisie keeps up to four recent named spending checks by reference alongside an interrupted trip. Say “Back to the bike” or “Back to dinner” to choose one. Returning checks that the original preview still belongs to this chat and hasn’t expired. A side question doesn’t extend those 15 minutes. A fresh calculation uses the current plan. “Start over” clears the conversational focus. Use **Things to decide** for saved trip options.
 
 **Two people, one bill.** Ask “We’re two people. Is Saturday at 7 pm clear for dinner, and can we afford €80 each?” Huisie checks the slot and the €160 total. “€80 for two” means €80 in total. If the last price was for one person, “That’s each. There are two of us” corrects the calculation. “Two courses” and “two hours” don’t count as a headcount.
 
@@ -151,7 +171,7 @@ We used [REA](https://github.com/morluto/rea) to inspect six files from the [Ras
 | Reference | What Huisie does |
 | --- | --- |
 | [Forms and the next required slot](https://github.com/RasaHQ/rasa/blob/3.6.21/rasa/core/actions/forms.py#L432-L483) | Keep verified amounts and dates. Ask for the missing detail and accept a reply from either partner. |
-| [Tracker events](https://github.com/RasaHQ/rasa/blob/3.6.21/rasa/shared/core/trackers.py#L478-L513) and [switching tasks in the financial demo](https://github.com/RasaHQ/financial-demo/blob/main/actions/actions.py#L790-L915) | [Pause and resume](../src/household/planning/assistant/context.rs) one check, with explicit reset and expiry. |
+| [Tracker events](https://github.com/RasaHQ/rasa/blob/3.6.21/rasa/shared/core/trackers.py#L478-L513) and [switching tasks in the financial demo](https://github.com/RasaHQ/financial-demo/blob/main/actions/actions.py#L790-L915) | [Pause and resume](../src/household/planning/assistant/context.rs) named checks, with explicit reset and expiry. |
 | [Two-stage fallback](https://github.com/RasaHQ/rasa/blob/3.6.21/rasa/core/actions/two_stage_fallback.py#L31-L72) | Ask a specific question when a direct reply is unclear. After a second miss on a priced preview, offer a concrete way to continue. |
 
 Both tools were used for research only. The existing Rust planner calculates the amounts, checks the dates and enforces the two-person approval rules. [Telegram tests](../tests/home.rs) and [web tests](../tests/playground.rs) exercise these behaviours with fictional households.
@@ -190,7 +210,7 @@ For everyday purchases, tap **Check purchase** and reply with a price such as `4
 
 Both partners see amounts, goal titles and event previews. The [administrator bot receives ordinary messages](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) in this dedicated group. Huisie checks that only the two partners and the bot are present. It ignores forwarded messages. OpenAI can process group messages, voice transcripts and photos even if Huisie stays quiet. Deepgram transcribes voice notes. Keep unrelated private information out of the group and crop booking details before sending.
 
-For an automatic reply, Huisie uses up to six recent messages from the last two minutes. A direct reply can quote an older message. The model may also see short item labels and temporary numbers, date or time choices and the outstanding question from the active preview. Prices in the messages are visible. Huisie keeps the earlier amounts from the stored preview, ledger and forecast local. Rust checks the suggested changes against the messages and calculates the result.
+For an automatic reply, Huisie uses up to six recent messages from the last two minutes. A direct reply can quote an older message. The model may also see short labels for open checks, temporary item numbers, date or time choices, the outstanding question and recent activity suggestions or preferences. Prices in the messages are visible. Huisie keeps the earlier amounts from the stored preview, ledger and forecast local. Rust checks the suggested changes against the messages and calculates the result.
 
 Huisie encrypts temporary context and excludes it from board backups. Telegram retains its own chat history. Structured commands with figures work without AI. `/stop` pauses opt-in alerts only.
 

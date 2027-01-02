@@ -12,6 +12,18 @@ pub(super) struct Edit {
     turn: i64,
 }
 
+fn restates_price(price: &Price, reference: &str) -> bool {
+    let Some((_, verb)) = price.before.rsplit_once(reference) else {
+        return false;
+    };
+    matches!(verb.trim(), "is" | "is now" | "costs" | "now costs" | "kost" | "kos")
+        && !price
+            .before
+            .split_whitespace()
+            .any(|w| matches!(w, "add" | "another" | "extra" | "additional" | "plus"))
+        && !matches!(price.after.split_whitespace().next(), Some("extra" | "more" | "less"))
+}
+
 impl Edit {
     fn needs_item(&self) -> bool {
         self.op != CostOp::Add && self.targets.len() != 1
@@ -43,7 +55,7 @@ impl Basket {
         let items = labels(&self.items);
         let mut data = if self.alternatives {
             instruction
-                .push_str("\nTo select and edit together use revise.version original (1), alternative (2) or cheaper.");
+                .push_str("\nUse revise.version original (1), alternative (2), third, fourth, fifth, sixth or cheaper. For selection alone use edit with [].");
             json!({"alternatives":items})
         } else if self.editable() {
             instruction.push_str(
@@ -68,11 +80,11 @@ impl Basket {
         }
         if let Some(comparison) = &self.comparison {
             instruction.push_str(
-                "\nSet revise.version to original, alternative or cheaper when named. Use its IDs for edits. \
+                "\nSet revise.version to the specified option (original, alternative, third, fourth, fifth, sixth) or cheaper. Use its IDs for edits. \
                  Use edit with [] to select, explain to inspect without selecting.",
             );
             data["version"] = json!(comparison.active());
-            data["other"] = json!({"version":comparison.inactive(),"items":labels(&comparison.other)});
+            data["others"] = json!(comparison.inactive());
         }
         if let Some(q) = self.question() {
             if q.needs_item() {
@@ -131,7 +143,7 @@ impl Basket {
             || changes.len() > 12
             || !line.clear
             || line.uncertain
-            || line.unpriced_number
+            || line.unpriced_number && !self.numbered_choice(line)
             || unit_price(line)
             || negated(line)
             || changes.len() == 1 && walking_with_extras(line)
@@ -145,7 +157,7 @@ impl Basket {
         let mut edits = Vec::new();
         let mut references = Vec::new();
         for change in changes {
-            let op = change.op;
+            let mut op = change.op;
             let reference = normalized(&change.reference);
             let start = intake::locate(&line.text, &reference)?;
             if !name_ok(&reference)
@@ -179,12 +191,23 @@ impl Basket {
             if targets.len() != change.targets.len() || targets.iter().any(|&i| self.name(i).is_none()) {
                 return None;
             }
+            let literal = self.matches(&reference);
             if op == CostOp::Add {
                 if !targets.is_empty() {
                     return None;
                 }
-            } else {
-                let literal = self.matches(&reference);
+                // Restating an existing price must not charge it twice, even if intake proposes an addition.
+                if let Some(id) = change.price
+                    && restates_price(&line.prices[id - 1], &reference)
+                    && (literal.len() > 1
+                        || literal
+                            .iter()
+                            .any(|&i| self.name(i).is_some_and(|name| normalized(name) == reference)))
+                {
+                    op = CostOp::Replace;
+                }
+            }
+            if op != CostOp::Add {
                 if !literal.is_empty() {
                     if targets.iter().any(|id| !literal.contains(id)) {
                         return None;
@@ -515,6 +538,14 @@ impl Basket {
             return Ok(unknown(lang));
         }
         let restore = compare.then(|| self.original());
+        if let Some(active) = self.comparison.as_ref().map(Comparison::active)
+            && self
+                .edits
+                .iter()
+                .any(|e| e.targets == [1] && (e.op == CostOp::Remove || e.name.is_some()))
+        {
+            self.forget_arrival(active);
+        }
         if self.apply_edits().is_none() {
             return Ok(unknown(lang));
         }
@@ -525,10 +556,8 @@ impl Basket {
             return Ok(unknown(lang));
         };
         if let Some(mut original) = restore {
-            original.comparison = Some(Comparison {
-                other: self.items,
-                alternative: false,
-            });
+            original.comparison = Some(Comparison::alternative(self.items));
+            original.arrivals.clear();
             return original.show_comparison(&l, id, lang);
         }
         let mut reply = together(&l, id, self, lang, false)?;
@@ -592,16 +621,17 @@ pub(super) async fn preview(scope: &Scope, id: i64, lines: &[Line], d: &Discussi
         } => {
             let view = basket.requested_version(line, *version);
             if let Some(view) = view
-                && !basket.select(view)
+                && !basket.select_for_edit(view, line)
             {
                 return Ok(no_preview(lang));
             }
             if changes.is_empty() {
                 if view.is_none()
+                    || line.unpriced_number && !basket.numbered_choice(line)
                     || !line.clear
                     || line.uncertain
                     || !line.prices.is_empty()
-                    || adding(line)
+                    || adding(line) && !basket.keep_extra(line)
                     || removing(line)
                     || negated(line)
                     || !matches!(decision, CostDecision::Edit | CostDecision::Explain)
@@ -612,8 +642,8 @@ pub(super) async fn preview(scope: &Scope, id: i64, lines: &[Line], d: &Discussi
                 if l.revision != d.revision {
                     return Ok(plain(EXPIRED));
                 }
-                if *decision == CostDecision::Explain {
-                    let reply = together(&l, id, basket, lang, true)?;
+                if *decision == CostDecision::Explain || line.has(&["if ", "als ", "as ons "]) {
+                    let reply = together(&l, id, basket, lang, *decision == CostDecision::Explain)?;
                     return Ok(plain(reply.text));
                 }
                 return together(&l, id, basket, lang, false);

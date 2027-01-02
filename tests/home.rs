@@ -1875,7 +1875,12 @@ fn household_chat() -> client::HttpFake {
 }
 
 async fn setup_chat_finances(app: &Application) {
+    setup_chat_bills(app, vec![]).await;
+}
+
+async fn setup_chat_bills(app: &Application, bills: Vec<app::household::planning::Bill>) {
     let profile = app::household::planning::Profile {
+        bills,
         as_of: "2027-01-02".into(),
         balance: Some(300000),
         income: 200000,
@@ -2642,7 +2647,7 @@ async fn direct_checks_explain_and_open_the_exact_purchase_without_recording_it(
     setup_chat_finances(&app).await;
     let group = household_chat();
     let mut both = planning_reply(json!({"ask":"afford","amount":8000,"name":"Headphones"}), "€80");
-    both.also = Some(Lookup::NextEvent);
+    both.also = Some(vec![Lookup::NextEvent]);
     let model = ConversationAgent::fake()
         .reply(both)
         .reply(planning_reply(json!({"ask":"bought","amount":10000}), "€100"))
@@ -2718,10 +2723,25 @@ async fn direct_checks_explain_and_open_the_exact_purchase_without_recording_it(
 
 #[laravel::test(app=with_agent)]
 async fn income_and_bills_are_private_and_not_spending_room(app: Application) -> Result<()> {
-    use app::household::worker::work_once;
+    use app::household::{
+        planning::{Bill, Frequency},
+        worker::work_once,
+    };
     use laravel::ai::Agent;
     app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
-    setup_chat_finances(&app).await;
+    setup_chat_bills(
+        &app,
+        ["Energy", "Water"]
+            .into_iter()
+            .map(|name| Bill {
+                name: name.into(),
+                amount: 12345,
+                date: "2027-01-05".into(),
+                repeat: Frequency::Once,
+            })
+            .collect(),
+    )
+    .await;
     let group = household_chat();
     let answer = |topic| Participation {
         moment: Moment::Answer,
@@ -2731,7 +2751,7 @@ async fn income_and_bills_are_private_and_not_spending_room(app: Application) ->
         also: None,
     };
     let mut both = answer(Lookup::Income);
-    both.also = Some(Lookup::Bills);
+    both.also = Some(vec![Lookup::Bills]);
     let model = ConversationAgent::fake()
         .reply(answer(Lookup::SpendingRoom))
         .reply(answer(Lookup::Income))
@@ -2742,6 +2762,10 @@ async fn income_and_bills_are_private_and_not_spending_room(app: Application) ->
                 name: Some("Energy".into()),
                 detail: Default::default(),
             }),
+            ..answer(Lookup::Bills)
+        })
+        .reply(Participation {
+            also: Some(vec![Lookup::Bills, Lookup::Income, Lookup::Income]),
             ..answer(Lookup::Bills)
         })
         .prevent_stray_prompts();
@@ -2781,9 +2805,25 @@ async fn income_and_bills_are_private_and_not_spending_room(app: Application) ->
         button(&response, "Open Money")["url"],
         "https://home.example.test/plan#money"
     );
-    model.assert_prompted_times(5);
+    command(
+        &app,
+        6,
+        12,
+        "@HomeBot How much are Energy and Water? And what’s our income?",
+    )
+    .await;
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert_eq!(text.matches("household bills").count(), 1, "{text}");
+    assert_eq!(text.matches("take-home pay").count(), 1, "{text}");
+    assert!(!text.contains('€') && !text.contains("Jan"), "{text}");
+    model.assert_prompted_times(6);
     model.assert_prompted(|p| {
-        !p.text().contains("200000") && !p.text().contains("300000") && p.text().contains("income")
+        !p.text().contains("12345")
+            && !p.text().contains("200000")
+            && !p.text().contains("300000")
+            && p.text().contains("income")
     });
     Ok(())
 }
@@ -3262,7 +3302,7 @@ async fn why_recomputes_a_changed_plan_and_a_calendar_error_preserves_the_budget
         client::failed_connection(),
     );
     let mut both = planning_reply(json!({"ask":"afford","amount":8000,"name":"Headphones"}), "€80");
-    both.also = Some(Lookup::NextEvent);
+    both.also = Some(vec![Lookup::NextEvent]);
     let _model = ConversationAgent::fake().reply(both).prevent_stray_prompts();
     command(
         &app,
@@ -4643,6 +4683,233 @@ async fn group_considers_each_limit_but_intervenes_only_for_an_unresolved_commit
     let after = board(&app, 2).await;
     for key in ["available", "ledger", "options", "reviews", "expenses", "history"] {
         assert_eq!(before[key], after[key]);
+    }
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn group_checks_the_time_and_the_entire_cost_across_both_messages(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    app.command("huisie:finance-demo").await.assert_successful();
+    let group = household_chat();
+    let reading = |i, start, end, from, until, price| Participation {
+        source: i,
+        ..interpreted(
+            json!({"outing":{"day":"2027-01-03","start":start,"end":end,"same_time":false,
+          "price":{"field":"amount","text":price,"source":i},
+          "checks":{"uncertain":[],"evidence":[{"field":"date","text":"Sunday","source":1-i},
+          {"field":"time","text":from,"source":1-i},{"field":"end_time","text":until,"source":1-i}]}}}),
+        )
+    };
+    let _model = ConversationAgent::fake()
+        .reply(reading(0, "12:00", "14:00", "noon", "2 pm", "€90"))
+        .reply(reading(1, "13:30", "15:00", "13:30", "15:00", "€96"))
+        .reply(Participation {
+            source: 1,
+            ..interpreted(json!({"costs":{"action":"combine","items":["tickets","parking"]}}))
+        })
+        .prevent_stray_prompts();
+    let before = board(&app, 1).await;
+    command(&app, 1, 11, "The pottery class is €90 for two of us.").await;
+    command(
+        &app,
+        2,
+        12,
+        "Sunday from noon to 2 pm. Can we afford it and are we free?",
+    )
+    .await;
+    app.travel(9.seconds());
+    assert!(work_once().await?);
+    let pottery = last_message(&group);
+    app.travel(61.seconds());
+    command(
+        &app,
+        3,
+        11,
+        "Can we fit the kids' show in on Sunday from 13:30 to 15:00?",
+    )
+    .await;
+    command(
+        &app,
+        4,
+        12,
+        "And can we cover €96 for the tickets and €10 parking today?",
+    )
+    .await;
+    app.travel(9.seconds());
+    assert!(work_once().await?);
+    let show = last_message(&group);
+    let a = pottery["text"].as_str().unwrap();
+    let b = show["text"].as_str().unwrap();
+    assert!(
+        a.contains("12:00")
+            && a.contains("€90")
+            && a.contains("€50")
+            && b.contains("13:30")
+            && b.contains("€106")
+            && b.contains("€6 below"),
+        "{a}\n{b}"
+    );
+    app.travel(61.seconds());
+    command(
+        &app,
+        5,
+        11,
+        "Are we free on Sunday from 12:15 to 13:15 for the matinee?",
+    )
+    .await;
+    command(&app, 6, 12, "And would €91 for the tickets and €14 for parking work?").await;
+    app.travel(9.seconds());
+    assert!(work_once().await?);
+    let alternative = last_message(&group);
+    let text = alternative["text"].as_str().unwrap();
+    assert!(
+        text.contains("12:15") && text.contains("looks clear") && text.contains("€105") && !text.contains("€211"),
+        "{alternative}"
+    );
+    assert_eq!(group.sent().iter().filter_map(telegram_message).count(), 3);
+    let after = board(&app, 2).await;
+    for key in ["available", "ledger", "options", "reviews", "expenses", "history"] {
+        assert_eq!(before[key], after[key]);
+    }
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn group_keeps_a_separate_quote_out_of_the_requested_total(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    app.command("huisie:finance-demo").await.assert_successful();
+    let group = household_chat();
+    let _model = ConversationAgent::fake()
+        .reply(interpreted(
+            json!({"costs":{"action":"combine","items":["bike","lock"]}}),
+        ))
+        .prevent_stray_prompts();
+    command(&app, 1, 11, "I found that bike for €82.").await;
+    command(&app, 2, 12, "Separate thing, the blender's dropped to €46.").await;
+    command(
+        &app,
+        3,
+        11,
+        "The bike needs a €25 lock. Are we okay for the bike and lock today?",
+    )
+    .await;
+    app.travel(9.seconds());
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.contains("€107") && !text.contains("€71") && !text.contains("€153"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn incomplete_photo_needs_headcount_before_using_a_rate_and_one_fee(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    app.command("huisie:finance-demo").await.assert_successful();
+    let group = household_chat();
+    let quote = |price| {
+        interpreted(json!({"plan":{"question":{"ask":"afford","name":"climbing"},
+        "checks":{"uncertain":[],"evidence":[{"field":"amount","text":price},{"field":"amount","text":"Service fee €4"}]}}}))
+    };
+    let _model = ConversationAgent::fake()
+        .reply(quote("Per person €34"))
+        .reply(interpreted(json!({"terms":{"facts":[]}})))
+        .reply(quote("Per person $14"))
+        .prevent_stray_prompts();
+    let picture = || json!({"caption":"@HomeBot Can we afford this?","photo":[{"file_id":"quote"}]});
+    send(&app, 1, 11, picture(), Value::Null).await;
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.contains("€34")
+            && text.contains("€4")
+            && text.contains("How many")
+            && !text.contains("fits")
+            && !response.to_string().contains("Save"),
+        "{response}"
+    );
+    command(
+        &app,
+        2,
+        12,
+        "@HomeBot It’s for three of us, plus that one fee. What’s the total?",
+    )
+    .await;
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    let text = response["text"].as_str().unwrap();
+    assert!(
+        text.contains("€106") && text.contains("€6 over") && !text.contains("fits"),
+        "{response}"
+    );
+    send(&app, 3, 11, picture(), Value::Null).await;
+    assert!(work_once().await?);
+    let response = last_message(&group);
+    assert!(
+        !response.to_string().contains("€14") && !response.to_string().contains("€106"),
+        "{response}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app=with_agent)]
+async fn check_the_balance_on_a_booking_photo_only_with_supported_dates(app: Application) -> Result<()> {
+    use app::household::worker::work_once;
+    use laravel::ai::Agent;
+    app.travel_to("2027-01-02T10:00:00Z".parse::<laravel::time::Timestamp>()?);
+    app.command("huisie:finance-demo").await.assert_successful();
+    let group = household_chat();
+    let quote = |due| {
+        interpreted(json!({"plan":{
+            "question":{"ask":"afford","name":"studio","amount":14500,"deposit":4000,"deposit_by":"2027-01-02","deadline":"2027-01-15"},
+            "checks":{"uncertain":[],"evidence":[{"field":"amount","text":"Total €145"},{"field":"amount","text":"Deposit €40"},
+            {"field":"date","text":"now"},{"field":"date","text":due}]}
+        }}))
+    };
+    let _model = ConversationAgent::fake()
+        .reply(quote("15 Jan"))
+        .reply(quote("after payday"))
+        .prevent_stray_prompts();
+    for id in 1..=2 {
+        send(
+            &app,
+            id,
+            11,
+            json!({"caption":"@HomeBot Is this affordable before payday?","photo":[{"file_id":"quote"}]}),
+            Value::Null,
+        )
+        .await;
+        assert!(work_once().await?);
+        let response = last_message(&group);
+        let text = response["text"].as_str().unwrap();
+        assert!(
+            text.contains("€145")
+                && text.contains("€40")
+                && text.contains("€105")
+                && !response.to_string().contains("Save"),
+            "{response}"
+        );
+        if id == 1 {
+            assert!(
+                text.contains("€5 over") && text.contains("€45 below") && text.contains("15 January"),
+                "{response}"
+            );
+        } else {
+            assert!(
+                text.contains('?') && !text.contains("15 January") && !text.contains("below"),
+                "{response}"
+            );
+        }
     }
     Ok(())
 }

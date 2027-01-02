@@ -15,6 +15,8 @@ pub(crate) enum Partial {
     Money,
     Calendar,
     RoundTrip,
+    UnclearPrice(usize),
+    UnclearPlus,
 }
 
 #[derive(Debug)]
@@ -49,6 +51,7 @@ impl Line {
             ]
             .iter()
             .any(|term| evidence::locate(&text, term).is_some());
+        let unsupported = uncertain;
         let clear = super::conversation::clear_reference(input).is_some();
         let words: Vec<_> = text.split_whitespace().collect();
         let token = |i| {
@@ -57,6 +60,25 @@ impl Line {
                 .copied()
                 .unwrap_or("")
                 .trim_matches(['?', '!', '.', ',', ':', ';', '(', ')'])
+        };
+        let count_at = |i| {
+            evidence::cardinal(token(i)).is_some()
+                && matches!(
+                    token(i + 1),
+                    "adults"
+                        | "adult"
+                        | "children"
+                        | "child"
+                        | "kids"
+                        | "tickets"
+                        | "people"
+                        | "kinderen"
+                        | "kinders"
+                        | "volwassenen"
+                        | "volwassenes"
+                        | "grown-ups"
+                        | "grown-up"
+                )
         };
         let currency = |word| matches!(word, "euro" | "euros" | "eur" | "€");
         let mut spans = Vec::new();
@@ -107,8 +129,13 @@ impl Line {
             let amount = compound.or_else(|| parse_euros(span));
             // A leading € already bounds the number on the left ("until four? €80").
             let first = if w.starts_with('€') || currency(w) { i } else { 0 };
+            // The next item's count is not the fractional part of this price.
+            let end = i + n;
+            let boundary = count_at(end) && words[end - 1].ends_with([',', ';', '.'])
+                || matches!(token(end), "and" | "en") && count_at(end + 1);
+            let stop = if boundary { end } else { words.len() };
             if amount.is_none()
-                || !evidence::complete(Field::Amount, &words[first..], i - first, i + n - first)
+                || !evidence::complete(Field::Amount, &words[first..stop], i - first, end - first)
                 || audio
                     .as_ref()
                     .is_some_and(|speech| !clear_span(original, speech, span, Field::Amount))
@@ -125,6 +152,7 @@ impl Line {
             && words.iter().enumerate().any(|(i, _)| {
                 token(i).starts_with(|c: char| c.is_ascii_digit())
                     && parse_euros(token(i)).is_some()
+                    && !count_at(i)
                     && !spans.iter().any(|&(a, b, ..)| a <= i && i < b)
                     && ["plus", "and", "en", "+"].contains(&token(i.wrapping_sub(1)))
                     && (spans.len() > 1 || ["for", "on", "voor", "vir", "extra", ""].contains(&token(i + 1)))
@@ -147,6 +175,27 @@ impl Line {
             })
             .collect();
         let partial = audio.as_ref().filter(|_| !clear && photo.is_none()).and_then(|speech| {
+            // Keep a clear second charge only when every other material word is reliable.
+            if !unsupported && !unpriced_number && spans.len() == 2 && uncertain {
+                for (id, (start, end, _, _)) in spans.iter().enumerate() {
+                    if evidence::reliable(speech, &words, |i| {
+                        (*start..*end).contains(&i)
+                            && !currency(token(i))
+                            && token(i).chars().any(|c| c.is_ascii_digit())
+                            || i == 0 && matches!(token(i), "the" | "de" | "het" | "die")
+                    }) && !evidence::reliable(&speech[*start..*end], &words[*start..*end], |_| false)
+                    {
+                        return Some(Partial::UnclearPrice(id));
+                    }
+                }
+            }
+            if !uncertain
+                && spans.len() >= 2
+                && !text.contains("only if")
+                && evidence::reliable(speech, &words, |i| token(i) == "plus")
+            {
+                return Some(Partial::UnclearPlus);
+            }
             if !spans.is_empty()
                 && evidence::reliable(speech, &words, |i| {
                     spans.iter().any(|(start, end, ..)| (*start..*end).contains(&i))

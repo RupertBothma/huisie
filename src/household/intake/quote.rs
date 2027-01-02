@@ -455,7 +455,7 @@ fn typed_range(text: &str, start: Option<&str>, end: Option<&str>) -> Option<boo
         .filter(|(_, w)| matches!((w[0], w[2]), ("between", "and") | ("from", "to")));
     let (i, range) = ranges.next()?;
     let suffix = hour_qualifier(&words[i + 4..]);
-    if suffix.is_empty() {
+    if suffix.is_empty() || range[1] == "noon" {
         return None;
     }
     Some(
@@ -485,6 +485,7 @@ fn supported_time(messages: &[Source], source: usize, spans: &[Span], field: Fie
             .trim_end_matches(" uur");
             // For speech verify the full span, including the qualifier.
             if audio.is_none()
+                && hour != "noon"
                 && hour.split_whitespace().count() == 1
                 && !valid_time(hour)
                 && let Some(at) = locate(&line.to_lowercase(), hour)

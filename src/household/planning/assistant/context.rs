@@ -45,8 +45,8 @@ impl Aside {
 impl Discussion {
     // Deliberately project only what this turn can refer to. Never serialize the discussion into a prompt.
     pub(super) fn focus(&self, line: &intake::prices::Line) -> String {
-        if self.explore.is_some() {
-            return "Two activity ideas are open. Use explore to refine them. Never treat a preference or a selection as agreement to save.".into();
+        if let Some(ideas) = &self.explore {
+            return ideas.focus();
         }
         if self.limits.is_some() {
             return "A spending check is open. Keep its limits and preview price through corrections. For a new price or limit use terms. For an unrelated question answer it independently.".into();
@@ -281,5 +281,160 @@ impl Discussion {
         answer.aside = Some(Aside::Retry);
         answer.language = lang;
         Some(answer)
+    }
+}
+
+// Keep references, never nested discussions. A different purchase must not renew an older quote.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Preview {
+    name: String,
+    reference: i64,
+    expires: i64,
+}
+
+impl Preview {
+    pub(super) async fn load(&self) -> Result<Option<Discussion>> {
+        if self.expires <= wall_now() {
+            return Ok(None);
+        }
+        let value = crate::household::alerts::preview_context(&self.reference.to_string()).await?;
+        Ok(value
+            .as_deref()
+            .and_then(discussion)
+            .filter(|d| d.reference == self.reference))
+    }
+}
+
+impl Discussion {
+    fn label(&self) -> Option<String> {
+        let name = if let Some(b) = &self.basket {
+            b.plan_name()?
+        } else if let Some(plan) = &self.limits {
+            plan.name.as_deref()?
+        } else if self.is_purchase() {
+            self.subject()?
+        } else {
+            return None;
+        };
+        let name = normalized(costs::label(name)?);
+        let short = subject_name(&name);
+        (!matches!(
+            short,
+            "purchase" | "aankoop" | "it" | "that" | "something" | "this" | "both" | "both of us"
+        ))
+        .then(|| short.to_owned())
+    }
+
+    pub(super) fn referenced(&self, line: &intake::prices::Line) -> Option<&Preview> {
+        if !line.clear || line.uncertain {
+            return None;
+        }
+        let text = line.text.as_str();
+        let wanted = ["back to ", "terug naar ", "terug na ", "i meant the ", "i meant "]
+            .into_iter()
+            .find_map(|s| {
+                text.strip_prefix(s)
+                    .or_else(|| text.rsplit_once(&format!(". {s}")).map(|(_, t)| t))
+            })?;
+        let wanted = subject_name(wanted);
+        let subject = wanted.split([',', '.', '?', '!']).next()?.trim_end();
+        let short = [" with ", " and ", " if ", " can ", " could ", " met ", " en "]
+            .into_iter()
+            .filter_map(|join| subject.split_once(join).map(|(name, _)| name))
+            .min_by_key(|s| s.len())
+            .unwrap_or(subject);
+        let mut matches = self.previews.iter().filter(|p| {
+            wanted
+                .strip_prefix(&p.name)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ',', '.', '?', '!']))
+                || short.chars().count() >= 3 && p.name.strip_suffix(short).is_some_and(|prefix| prefix.ends_with(' '))
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+
+    pub(super) fn focus_with_previews(&self, line: &intake::prices::Line) -> String {
+        let mut prompt = self.focus(line);
+        let others: Vec<_> = self
+            .previews
+            .iter()
+            .filter(|p| p.expires > wall_now() && p.reference != self.reference)
+            .map(|p| &p.name)
+            .collect();
+        if !others.is_empty() {
+            prompt.push_str(&format!(
+                "\nOther open checks (labels only): {}. Never combine unrelated plans.",
+                json!(others)
+            ));
+        }
+        prompt
+    }
+
+    pub(super) async fn recheck(mut self, scope: Scope, id: i64, line: &intake::prices::Line) -> Result<Answer> {
+        let lang = self.language;
+        self.reference = id;
+        if let Some(plan) = &self.limits {
+            let mut answer = plan.check(&scope, lang, false).await?;
+            if let Some(window) = plan.window.clone()
+                && let Some(calendar) = slots::bounded(&scope, line, Some(&Aside::Search(window)), lang).await?
+            {
+                answer.text = format!("{}\n{}", calendar.text, answer.text);
+                answer.aside = calendar.aside;
+            }
+            return answer.remember(self);
+        }
+        let ledger = ledger::read(&scope).await?;
+        if let Some(basket) = self.basket.take() {
+            return together(&ledger, id, basket, lang, true);
+        }
+        if self.prompt != Prompt::None {
+            return self.back(scope, id, Follow::BackToPurchase, None).await;
+        }
+        render(&scope, &ledger, id, self, "").await
+    }
+}
+
+impl Answer {
+    pub(super) fn carry(&mut self, mut previous: Vec<Preview>, id: i64, lookups: Vec<Lookup>) -> Result<()> {
+        if self.dismissed {
+            return Ok(());
+        }
+        let Some(mut d) = self.context.as_deref().and_then(discussion) else {
+            return Ok(());
+        };
+        let now = wall_now();
+        previous.retain(|p| p.expires > now);
+        if d.reference == id
+            && let Some(name) = d.label()
+        {
+            if d.basket.is_some()
+                && previous.iter().skip(1).any(|p| p.name == name)
+                && intake::locate(&self.text.to_lowercase(), &name).is_none()
+            {
+                self.text.insert_str(
+                    0,
+                    &say!(
+                        d.language,
+                        "Back to the {name} · ",
+                        "Terug naar de {name} · ",
+                        "Terug na die {name} · "
+                    ),
+                );
+            }
+            previous.retain(|p| p.name != name);
+            previous.insert(
+                0,
+                Preview {
+                    name,
+                    reference: id,
+                    expires: now + 900,
+                },
+            );
+        }
+        previous.truncate(4);
+        d.previews = previous;
+        d.follow_up_lookups = lookups;
+        self.context = Some(crypt::encrypt(d)?);
+        Ok(())
     }
 }

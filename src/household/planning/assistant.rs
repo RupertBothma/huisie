@@ -5,6 +5,7 @@ mod explore;
 mod follow;
 mod limits;
 mod payments;
+mod questions;
 mod replies;
 mod slots;
 mod status;
@@ -50,6 +51,7 @@ pub(crate) enum Aside {
         end: Option<String>,
     },
     Bill(String),
+    Bills(Vec<String>),
     Retry,
 }
 
@@ -125,6 +127,33 @@ impl Answer {
         self
     }
 
+    async fn add_lookups(&mut self, scope: &Scope, also: &[Lookup], lang: Language) -> Result<Vec<Lookup>> {
+        let mut answered = Vec::new();
+        for &other in also {
+            if self.dismissed || answered.contains(&other) {
+                continue;
+            }
+            answered.push(other);
+            let extra = lookup(scope, other, None, lang).await?;
+            if self.aside.is_none() {
+                self.aside = extra.aside;
+            }
+            if !self.text.is_empty() {
+                self.text.push_str("\n\n");
+            }
+            self.text.push_str(&extra.text);
+            if !self.ask {
+                for row in extra.buttons {
+                    if !self.buttons.contains(&row) {
+                        self.buttons.push(row);
+                    }
+                }
+            }
+        }
+
+        Ok(answered)
+    }
+
     fn remember(mut self, mut discussion: Discussion) -> Result<Self> {
         self.language = discussion.language;
         self.ask = !matches!(discussion.prompt, Prompt::None | Prompt::Destination) && discussion.choices.is_empty();
@@ -146,6 +175,10 @@ use costs::{Basket, together};
 
 #[derive(Default, Serialize, Deserialize)]
 struct Discussion {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previews: Vec<context::Preview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    follow_up_lookups: Vec<Lookup>,
     #[serde(default)]
     language: Language,
     #[serde(default)]
@@ -931,12 +964,18 @@ pub(crate) async fn answer(scope: Scope, id: i64, input: Input, context: Context
             return idea(text.clone(), lang).await;
         }
         if let Some(value) = intake::parse_euros(text).filter(|v| price(*v)) {
-            if d.limits.is_some() {
-                let line = intake::prices::Line::read(scope.actor_id, &(intake::euros(value), None, None));
+            if let Some(plan) = &d.limits {
+                let quote = if plan.awaiting_count() && text.trim().parse::<u8>().is_ok() {
+                    text.clone()
+                } else {
+                    intake::euros(value)
+                };
+                let line = intake::prices::Line::read(scope.actor_id, &(quote, None, None));
                 let aside = topic.as_ref().and_then(|v| crypt::decrypt::<Aside>(v).ok());
-                if let Some(answer) =
+                if let Some(mut answer) =
                     limits::preview(&scope, id, &[line], &d, aside.as_ref(), &Help::Terms { facts: vec![] }).await?
                 {
+                    answer.carry(d.previews, id, vec![])?;
                     return Ok(answer);
                 }
             }
@@ -1081,6 +1120,39 @@ async fn addressed(
             )
         })
     }))
+}
+
+// An itemised price and a time can come from different partners in the same turn.
+async fn include_time(
+    mut answer: Answer,
+    scope: Scope,
+    id: i64,
+    request: Help,
+    aside: Option<Aside>,
+    lang: Language,
+    lines: &[intake::prices::Line],
+) -> Result<Answer> {
+    if answer.aside.is_some() {
+        return Ok(answer);
+    }
+    let check = if let Help::Outing(mut q) = request
+        && (q.start.is_some() || q.same_time)
+    {
+        q.price = None;
+        q.checks
+            .uncertain
+            .retain(|f| !matches!(f, intake::Field::Amount | intake::Field::Currency));
+        Some(outing(scope, id, q, None, aside, lang).await?)
+    } else if let Some(when) = slots::paired_window(lines) {
+        slots::bounded(&scope, when, None, lang).await?
+    } else {
+        None
+    };
+    if let Some(check) = check {
+        answer.text = format!("{}\n{}", check.text, answer.text);
+        answer.aside = check.aside;
+    }
+    Ok(answer)
 }
 
 async fn outing(
@@ -1281,7 +1353,7 @@ async fn conversation(
         return d.choose_trip(scope, id, use_second).await.map(Some);
     }
     let voice = matches!(messages.last(), Some((_, (_, Some(_), _))));
-    let aside: Option<Aside> = topic.as_deref().and_then(|value| crypt::decrypt(value).ok());
+    let mut aside: Option<Aside> = topic.as_deref().and_then(|value| crypt::decrypt(value).ok());
     let clear = messages
         .last()
         .and_then(|(_, message)| intake::conversation::clear_reference(message));
@@ -1292,7 +1364,79 @@ async fn conversation(
         .map(|(actor, input)| intake::prices::Line::read(*actor, input))
         .collect();
     let line = lines.last().ok_or_else(unavailable)?;
+    if lines.len() == 1
+        && line.clear
+        && (addressed || question)
+        && !d.follow_up_lookups.is_empty()
+        && matches!(
+            line.text.as_str(),
+            "and the other question"
+                | "what about the other question"
+                | "and my other question"
+                | "en de andere vraag"
+                | "en die ander vraag"
+        )
+    {
+        let lang = intake::conversation::quick_language(&line.text).unwrap_or(d.language);
+        d.language = lang;
+        let mut answer = plain("");
+        answer.add_lookups(&scope, &d.follow_up_lookups, lang).await?;
+        return answer.remember(d).map(Some);
+    }
+    let previews = d.previews.clone();
+    if !line.prices.is_empty() && limits::new_topic(line) {
+        d.reset();
+        aside = None;
+    }
+    let returning_option = lines.len() == 1 && d.basket.as_ref().is_some_and(|b| b.returning_to_option(line));
+    if returning_option
+        && line.prices.is_empty()
+        && !costs::adding(line)
+        && let Some((language, _)) = context::return_to(&line.text)
+    {
+        if !d.basket.as_mut().is_some_and(|b| b.return_to_option(line)) {
+            return Ok(addressed.then(|| no_preview(language)));
+        }
+        d.language = language;
+        let mut answer = d.recheck(scope, id, line).await?;
+        answer.carry(previews, id, vec![])?;
+        return Ok(Some(answer));
+    }
+    if let Some(target) = d.referenced(line).filter(|_| !returning_option) {
+        let Some(mut found) = target.load().await? else {
+            return Ok(addressed.then(|| plain(EXPIRED)));
+        };
+        found.language = intake::conversation::quick_language(&line.text).unwrap_or(d.language);
+        found.previews = previews.clone();
+        d = found;
+        aside = None;
+        if line.prices.is_empty()
+            && (context::return_to(&line.text).is_some() || line.has(&["redo that", "can you redo", "check again"]))
+        {
+            let mut answer = d.recheck(scope, id, line).await?;
+            answer.carry(previews, id, vec![])?;
+            return Ok(Some(answer));
+        }
+    } else if line.clear
+        && !returning_option
+        && !line.prices.is_empty()
+        && ["back to ", "terug naar ", "terug na "]
+            .iter()
+            .any(|prefix| line.text.starts_with(prefix))
+        && !line.has(&[
+            "original",
+            "first one",
+            "second one",
+            "earlier",
+            "eerste",
+            "oorspronkelijke",
+        ])
+        && d.named_trip().is_none()
+    {
+        return Ok(addressed.then(|| no_preview(d.language)));
+    }
     if let Some(text) = clear
+        && line.prices.is_empty()
         && (addressed && messages.len() == 1 || !addressed && (d.paused.is_some() || d.other.is_some()))
         && let Some((language, name)) = context::return_to(text)
     {
@@ -1311,7 +1455,7 @@ async fn conversation(
     {
         return basket.choose(&scope, id, &d, item, line, &[]).await.map(Some);
     }
-    let focus = d.focus(line);
+    let focus = d.focus_with_previews(line);
     let reading = intake::conversation::listen(messages, &focus, recent, addressed, aside.as_ref()).await?;
     // A direct question can still have a fully evidenced answer when the model abstains.
     let abstained = reading.is_none();
@@ -1343,51 +1487,69 @@ async fn conversation(
     if let Some(pause) = lines.iter().rev().skip(1).find_map(status::Pause::from_line) {
         d.wait = Some(pause);
     }
-    let mut also = reading.also;
+    if reading.photo && addressed && lines.len() == 1 {
+        if let Some(answer) = payments::photo_split(&scope, id, lang, &reading.request).await? {
+            return Ok(Some(answer));
+        }
+        if let Some((plan, text)) = limits::Plan::photo_rate(line.actor, &reading.request, lang) {
+            return plain(text)
+                .remember(Discussion {
+                    reference: id,
+                    limits: Some(plan),
+                    language: lang,
+                    ..Default::default()
+                })
+                .map(Some);
+        }
+    }
+    let mut also = reading.also.unwrap_or_default();
     let request = resolve_reference(reading.request, reference.as_deref(), &d, aside.as_ref());
-    let mut response = if let Some(answer) = explore::preview(&scope, &lines, &d, &request).await? {
-        also = None;
+    let mut response = if let Some((topic, answer)) =
+        questions::named(&scope, line, aside.as_ref(), &request, lang).await?
+    {
+        also.retain(|t| *t != topic);
         answer
+    } else if let Some(answer) = explore::preview(&scope, &lines, &d, &request).await? {
+        answer
+    } else if let Some(answer) = costs::charges::preview(&scope, id, &lines, &d, &request).await? {
+        also.retain(|topic| *topic != Lookup::SpendingRoom);
+        include_time(answer, scope, id, request, aside, lang, &lines).await?
     } else if let Some(answer) = limits::preview(&scope, id, &lines, &d, aside.as_ref(), &request).await? {
-        also = None;
-        answer
+        include_time(answer, scope, id, request, aside, lang, &lines).await?
     } else if let Some(answer) = status::preview(&scope, id, line, &d, &request).await? {
-        also = also.filter(|topic| *topic != Lookup::Goals);
+        also.retain(|topic| *topic != Lookup::Goals);
         answer
     } else if let Some(answer) = slots::preview(scope, id, line, &d, aside.as_ref(), &request).await? {
-        also = also.filter(|topic| *topic != Lookup::SpendingRoom && *topic != Lookup::NextEvent);
+        also.retain(|topic| *topic != Lookup::SpendingRoom && *topic != Lookup::NextEvent);
         answer
     } else if let Some(answer) = payments::preview(&scope, id, line, &d, &request).await? {
-        also = None;
         answer
     } else if let Some(answer) = costs::preview(&scope, id, &lines, &d, &request, reading.continuing).await? {
-        also = also.filter(|topic| *topic != Lookup::SpendingRoom);
-        answer
+        also.retain(|topic| *topic != Lookup::SpendingRoom);
+        include_time(answer, scope, id, request, aside, lang, &lines).await?
     } else if abstained && !matches!(request, Help::Bill { .. }) {
         return Ok(d.repair(matches!(aside, Some(Aside::Retry))));
     } else {
         match request {
             Help::Lookup { topic: Lookup::Goals } if let Some(text) = &reference => {
-                also = also.filter(|topic| *topic != Lookup::Goals);
+                also.retain(|topic| *topic != Lookup::Goals);
                 goal_summary(&scope, id, text, d).await?
             }
             Help::Lookup { topic } => {
-                if also == Some(topic) {
-                    also = None;
-                }
+                also.retain(|other| *other != topic);
                 lookup(&scope, topic, None, lang).await?
             }
             Help::Dates { first, last, .. } => agenda(&scope, &first, last.as_ref().unwrap_or(&first), lang).await,
             Help::Chat { topic } => chat_reply(topic, voice, lang),
             Help::Bill { name, detail } => {
-                if also == Some(Lookup::Bills)
+                if also.contains(&Lookup::Bills)
                     && reference.as_deref().is_some_and(|s| {
                         !["bills", "total", "totaal", "rekeningen", "rekeninge"]
                             .iter()
                             .any(|term| intake::locate(s, term).is_some())
                     })
                 {
-                    also = None;
+                    also.retain(|topic| *topic != Lookup::Bills);
                 }
                 let name = name.or(match aside {
                     Some(Aside::Bill(bill)) => Some(bill),
@@ -1402,8 +1564,8 @@ async fn conversation(
                 .await?
             }
             Help::Outing(request) => {
-                if request.price.is_some() && also == Some(Lookup::SpendingRoom) {
-                    also = None;
+                if request.price.is_some() {
+                    also.retain(|topic| *topic != Lookup::SpendingRoom);
                 }
                 outing(scope, id, request, d.pause_for(false), aside, lang).await?
             }
@@ -1440,14 +1602,15 @@ async fn conversation(
             }
             Help::Idea { .. } => return Ok(None),
             Help::Follow { action } => {
-                if matches!(action, Follow::PerPersonLimit | Follow::PriceLimit | Follow::Both)
-                    && also == Some(Lookup::SpendingRoom)
-                {
-                    also = None;
+                if matches!(action, Follow::PerPersonLimit | Follow::PriceLimit | Follow::Both) {
+                    also.retain(|topic| *topic != Lookup::SpendingRoom);
                 }
                 follow(scope, id, d, action).await?
             }
             Help::Plan { question, checks } => {
+                if question.ask == Ask::Afford && question.amount.is_some() && checks.missing.is_empty() {
+                    also.retain(|topic| *topic != Lookup::SpendingRoom);
+                }
                 let view = if reading.suggest {
                     "suggest"
                 } else if reading.photo {
@@ -1467,21 +1630,8 @@ async fn conversation(
     {
         return Ok(None);
     }
-    if let Some(other) = also
-        && !response.dismissed
-    {
-        let extra = lookup(&scope, other, None, lang).await?;
-        response.aside = extra.aside.or(response.aside);
-        response.text.push_str("\n\n");
-        response.text.push_str(&extra.text);
-        if !response.ask {
-            for row in extra.buttons {
-                if !response.buttons.contains(&row) {
-                    response.buttons.push(row);
-                }
-            }
-        }
-    }
+    let answered = response.add_lookups(&scope, &also, lang).await?;
+    response.carry(previews, id, answered)?;
     response.limit_text();
     Ok(Some(response))
 }

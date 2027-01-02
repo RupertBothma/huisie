@@ -308,6 +308,11 @@ pub(super) fn give_space(line: &Line, question: bool, suggest: bool, request: &H
         && line.has(&[
             "i'd prefer",
             "i'd feel better",
+            "i'm okay with up to",
+            "i'd cap ",
+            "i'm comfortable with",
+            "wil ik maximaal",
+            "ek wil hoogstens",
             "i'd love",
             "i wish",
             "let's just dream",
@@ -420,6 +425,20 @@ pub(super) async fn preview(
         );
         return Ok(Some(answer));
     }
+    if line.has(&[
+        "did you pay",
+        "did you actually pay",
+        "did you book",
+        "did you actually book",
+        "heb je betaald",
+        "het jy betaal",
+    ]) {
+        return Ok(Some(plain(lang.pick(
+            "No, I didn’t pay or book anything. I can check the plan, but I can’t make purchases.",
+            "Nee, ik heb niets betaald of geboekt. Ik kan de planning controleren, maar geen aankopen doen.",
+            "Nee, ek het niks betaal of bespreek nie. Ek kan die plan nagaan, maar nie aankope doen nie.",
+        ))));
+    }
     let recheck = line.has(&[
         "what changed",
         "what's changed",
@@ -519,8 +538,16 @@ pub(super) async fn preview(
         .find(|e| intake::locate(&line.text, &e.name.to_lowercase()).is_some());
     let Some(name) = card
         .map(|c| c.rule.name.as_str())
-        .or(requested)
         .or_else(|| recent.map(|e| e.name.as_str()))
+        .or_else(|| {
+            requested.map(|short| {
+                prior
+                    .filter(|(full, _)| {
+                        short.len() >= 3 && full.to_lowercase().ends_with(&format!(" {}", short.to_lowercase()))
+                    })
+                    .map_or(short, |(full, _)| full)
+            })
+        })
         .or_else(|| prior.map(|(n, _)| n))
     else {
         if recheck && d.projection.is_some() {

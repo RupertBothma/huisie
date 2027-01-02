@@ -1032,6 +1032,20 @@ fn summary(
             " · waarvan {deposit} uiterlijk {by}",
             " · sluit {deposit} teen {by} in"
         ));
+        if let Some(balance) = rule
+            .target
+            .and_then(|total| total.checked_sub(amount))
+            .filter(|n| *n > 0)
+        {
+            let balance = lang.amount(balance);
+            let final_day = date(due);
+            terms.push_str(&say!(
+                lang,
+                " · {balance} after the deposit by {final_day}",
+                " · na de aanbetaling nog {balance} uiterlijk {final_day}",
+                " · ná die deposito nog {balance} teen {final_day}"
+            ));
+        }
     }
     let outcome = after.goal(rule.id);
     let next = lang.amount(outcome.map_or(0, |g| g.next));
@@ -1349,7 +1363,11 @@ pub(super) async fn render(
                     }
                     _ => lang.pick("Same price", "Dezelfde prijs", "Dieselfde prys").into(),
                 };
-                if view == "protect"
+                if (view == "protect" || delta < 0 && !matches!(view, "why" | "compare"))
+                    && trial.after.missing.is_none()
+                    && trial.after.blocked.is_none()
+                    && rule.id == old.id
+                    && rule.name == old.name
                     && let Ok(other) = l.trial(first)
                     && let Some((name, date)) = trial.cards.iter().filter(|c| c.rule.id != rule.id).find_map(|card| {
                         let target = trial.after.goal(card.rule.id)?.funded.as_deref()?;
@@ -1360,22 +1378,31 @@ pub(super) async fn render(
                     })
                 {
                     let when = lang.date(date, "%-d %B");
-                    let price = lang.amount(rule.target.unwrap_or_default());
-                    let decision = say!(
-                        lang,
-                        "Choose {price} to keep {name} on {when}.",
-                        "Kies {price} om {name} op {when} te houden.",
-                        "Kies {price} om {name} op {when} te hou."
-                    );
-                    reply.text = decision;
-                    if let Some(payment) = trial.after.goal(rule.id) {
-                        let next = lang.amount(payment.next);
+                    if view != "protect" {
                         reply.text.push_str(&say!(
                             lang,
-                            " Set aside {next} for the trip next payday.",
-                            " Zet de volgende betaaldag {next} opzij voor de reis.",
-                            " Sit volgende betaaldag {next} vir die reis opsy."
+                            "\n{name} is back on track for {when}.",
+                            "\n{name} ligt weer op schema voor {when}.",
+                            "\n{name} is weer op koers vir {when}."
                         ));
+                    } else {
+                        let price = lang.amount(rule.target.unwrap_or_default());
+                        let decision = say!(
+                            lang,
+                            "Choose {price} to keep {name} on {when}.",
+                            "Kies {price} om {name} op {when} te houden.",
+                            "Kies {price} om {name} op {when} te hou."
+                        );
+                        reply.text = decision;
+                        if let Some(payment) = trial.after.goal(rule.id) {
+                            let next = lang.amount(payment.next);
+                            reply.text.push_str(&say!(
+                                lang,
+                                " Set aside {next} for the trip next payday.",
+                                " Zet de volgende betaaldag {next} opzij voor de reis.",
+                                " Sit volgende betaaldag {next} vir die reis opsy."
+                            ));
+                        }
                     }
                 }
                 if view == "compare" {

@@ -343,6 +343,11 @@ pub(super) async fn travel_check(scope: &Scope, from: &str, to: &str) -> Result<
 
 // Private calendars expose only busy intervals. A name can resolve only on the fictional calendar.
 pub(super) fn event_end(date: Date, phrase: &str) -> Option<String> {
+    let start = only_event(date, Some(phrase))?;
+    Some(local(start + 7200).ok()?.strftime("%H:%M").to_string())
+}
+
+pub(super) fn only_event(date: Date, phrase: Option<&str>) -> Option<i64> {
     if !super::playground::enabled() {
         return None;
     }
@@ -353,13 +358,13 @@ pub(super) fn event_end(date: Date, phrase: &str) -> Option<String> {
         }
         let title = event["summary"].as_str()?.to_lowercase();
         let name = title.split_once(' ').map_or(title.as_str(), |(_, name)| name);
-        (phrase == title || phrase == name).then_some(*start)
+        phrase.is_none_or(|s| s == title || s == name).then_some(*start)
     });
     let start = matched.next()?;
     if matched.next().is_some() {
         return None;
     }
-    Some(local(start + 7200).ok()?.strftime("%H:%M").to_string())
+    Some(start)
 }
 
 async fn busy(scope: &Scope, window: Window) -> Result<(Vec<(i64, i64)>, String)> {

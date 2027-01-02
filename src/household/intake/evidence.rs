@@ -713,18 +713,18 @@ pub(super) fn spoken_date(phrase: &str, value: &str, today: Date) -> bool {
 }
 
 const MONTHS: [&str; 12] = [
-    "january januari januarie",
-    "february februari februarie",
-    "march maart",
-    "april",
+    "january januari januarie jan",
+    "february februari februarie feb",
+    "march maart mar mrt",
+    "april apr",
     "may mei",
-    "june juni junie",
-    "july juli julie",
-    "august augustus",
-    "september",
-    "october oktober",
-    "november",
-    "december desember",
+    "june juni junie jun",
+    "july juli julie jul",
+    "august augustus aug",
+    "september sep sept",
+    "october oktober oct okt",
+    "november nov",
+    "december desember dec des",
 ];
 
 // Resolve one unambiguous date in a payment clause. Reject incompatible date references.

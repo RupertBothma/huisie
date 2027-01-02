@@ -84,12 +84,12 @@ impl<'a> Suite<'a> {
                         },
                         source: 0,
                         also: if swapped && !intent["bill"].is_null() {
-                            Some(Lookup::Bills)
+                            Some(vec![Lookup::Bills])
                         } else {
                             (swapped
                                 && (intent["follow"]["action"] == "per_person_limit"
                                     || !intent["outing"]["price"].is_null()))
-                            .then_some(Lookup::SpendingRoom)
+                            .then_some(vec![Lookup::SpendingRoom])
                         },
                         request: (!intent.is_null())
                             .then(|| serde_json::from_value(intent.clone()))

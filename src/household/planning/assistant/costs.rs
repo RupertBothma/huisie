@@ -1,6 +1,8 @@
 //! A short-lived itemised check can never become a single transaction.
+pub(super) mod charges;
 mod comparison;
 mod edits;
+mod ranking;
 use super::*;
 use comparison::{Comparison, labels};
 use intake::{
@@ -46,6 +48,8 @@ impl Item {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Basket {
     items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credit: Option<charges::Credit>,
     pub each: bool,
     protected: bool,
     pending: Option<Item>,
@@ -57,6 +61,10 @@ pub(super) struct Basket {
     comparing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comparison: Option<Comparison>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    arrivals: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ranking: Option<ranking::Ranking>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ceilings: Vec<(i64, i64)>,
 }
@@ -85,7 +93,7 @@ pub(super) fn read_basket<'de, D: serde::Deserializer<'de>>(input: D) -> std::re
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Stored {
-        Current(Basket),
+        Current(Box<Basket>),
         Pair {
             first: i64,
             second: i64,
@@ -95,7 +103,7 @@ pub(super) fn read_basket<'de, D: serde::Deserializer<'de>>(input: D) -> std::re
         },
     }
     Ok(Option::<Stored>::deserialize(input)?.map(|record| match record {
-        Stored::Current(b) => b,
+        Stored::Current(b) => *b,
         Stored::Pair {
             first,
             second,
@@ -175,6 +183,13 @@ impl Basket {
                 .map(|i| (i.actor, i.name.as_deref().unwrap_or_default(), i.amount)),
             &self.ceilings,
         ))
+    }
+
+    pub(super) fn plan_name(&self) -> Option<&str> {
+        if self.each || self.alternatives || self.protected {
+            return None;
+        }
+        self.items.first()?.name.as_deref()
     }
 
     pub(super) fn ceiling(&self) -> Option<i64> {
@@ -469,8 +484,13 @@ impl Basket {
     }
 
     pub fn explain(&self, reply: &mut Answer, lang: Language, detail: bool) {
-        if detail {
+        if detail || self.has_comparison() && !self.alternatives {
             reply.text.push_str(&self.breakdown(lang));
+        }
+        if let Some(credit) = &self.credit
+            && self.items.first().map(|item| item.amount) == credit.due()
+        {
+            reply.text.insert_str(0, &credit.note(lang));
         }
         if self.protected {
             let protected = lang.amount(self.items[0].amount);
@@ -614,6 +634,7 @@ pub(super) fn adding(line: &Line) -> bool {
             "on top",
             "in addition",
             "add ",
+            "adding ",
             "as well",
             "extra ",
             "ook ",
@@ -711,16 +732,23 @@ fn item_name(price: &Price, proposed: Option<&str>) -> Option<String> {
     let plain = |s: &str| label(s).is_some();
     let article = [
         "for", "a", "an", "the", "voor", "vir", "de", "die", "een", "on", "each", "to", "total", "totaal", "uitgeven",
-        "aan",
+        "aan", "by", "via",
     ];
     let stop = [
         "and",
         "or",
         "en",
         "of",
+        "for",
+        "either",
+        "with",
+        "whichever",
         "today",
         "together",
         "tonight",
+        "arrives",
+        "arriving",
+        "at",
         "this",
         "but",
         "by",
@@ -749,6 +777,14 @@ fn item_name(price: &Price, proposed: Option<&str>) -> Option<String> {
         "on",
         "plus",
         "top",
+        "still",
+        "okay",
+        "sorry",
+        "correction",
+        "voor",
+        "samen",
+        "kunnen",
+        "we",
         "each",
         "per",
     ];
@@ -759,6 +795,9 @@ fn item_name(price: &Price, proposed: Option<&str>) -> Option<String> {
         .take(3)
         .collect::<Vec<_>>()
         .join(" ");
+    if tail == "park" && after.starts_with("to park") {
+        return Some("parking".into());
+    }
     let head = before
         .split_whitespace()
         .rev()
@@ -766,6 +805,7 @@ fn item_name(price: &Price, proposed: Option<&str>) -> Option<String> {
         .find(|w| {
             !article.contains(w)
                 && !stop.contains(w)
+                && intake::cardinal(w).is_none()
                 && !matches!(
                     *w,
                     "spend"
@@ -778,6 +818,11 @@ fn item_name(price: &Price, proposed: Option<&str>) -> Option<String> {
                         | "another"
                         | "costs"
                         | "cost"
+                        | "kost"
+                        | "kosten"
+                        | "zijn"
+                        | "extra"
+                        | "actually"
                         | "be"
                         | "we"
                         | "only"
@@ -839,7 +884,9 @@ fn is_total(p: &Price) -> bool {
 }
 
 fn alternatives(line: &Line, id: i64, labels: &[String]) -> Option<Basket> {
-    let [a, b] = line.prices.as_slice() else { return None };
+    if !(2..=6).contains(&line.prices.len()) {
+        return None;
+    }
     if !line.clear
         || line.uncertain
         || line.has(&["not each", "per night", " per day", "/night", "p.p."])
@@ -853,7 +900,7 @@ fn alternatives(line: &Line, id: i64, labels: &[String]) -> Option<Basket> {
         alternatives: true,
         ..Default::default()
     };
-    for (index, p) in [a, b].iter().enumerate() {
+    for (index, p) in line.prices.iter().enumerate() {
         let mut item = entry(line, id, index, labels.get(index).map(String::as_str));
         if line.units().any(|term| p.after.starts_with(term)) {
             if !line.two {
@@ -869,6 +916,10 @@ fn alternatives(line: &Line, id: i64, labels: &[String]) -> Option<Basket> {
     if list.items.iter().any(|item| item.name.is_none()) {
         return None;
     }
+    list.arrivals = line.prices.iter().map(ranking::arrival).collect();
+    if list.arrivals.iter().all(Option::is_none) {
+        list.arrivals.clear();
+    }
     Some(list)
 }
 
@@ -882,34 +933,6 @@ async fn options(
 ) -> Result<Option<Answer>> {
     let lang = d.language;
     let known = d.basket.as_ref();
-    if let Some(b) = known.filter(|b| b.alternatives)
-        && line.prices.is_empty()
-        && line.clear
-    {
-        let index = if line.has(&["second", "tweede", "option 2", "last one"]) {
-            Some(1)
-        } else if line.has(&["first", "eerste", "option 1"]) {
-            Some(0)
-        } else {
-            b.named(line)
-        };
-        if let Some(index) = index.filter(|&i| i < b.items.len()) {
-            if negated(line) || adding(line) || removing(line) || line.uncertain {
-                return Ok(Some(unknown(lang)));
-            }
-            let l = ledger::read(scope).await?;
-            if l.revision != d.revision {
-                return Ok(Some(plain(EXPIRED)));
-            }
-            let version = if index == 0 { Follow::Earlier } else { Follow::Latest };
-            let reply = b.clone().version_reply(version, &l, id, lang)?;
-            return Ok(Some(if line.has(&["if ", "als ", "as ons "]) {
-                plain(reply.text)
-            } else {
-                reply
-            }));
-        }
-    }
     if let [a, b] = line.prices.as_slice()
         && line.clear
         && !unit_price(line)
@@ -939,24 +962,68 @@ async fn options(
             return together(&ledger::read(scope).await?, id, basket, lang, false).map(Some);
         }
     }
-    let choice = line.prices.first().is_some_and(|p| {
+    let disjunction = line.prices.iter().take(line.prices.len().saturating_sub(1)).any(|p| {
         p.after
             .split_whitespace()
             .any(|w| w == "or" || lang != Language::English && w == "of")
-    }) || line.has(&[
-        " versus ",
-        " vs ",
-        "compare ",
-        "either ",
-        "which one",
-        "vergelijk ",
-        "vergelyk ",
-    ]);
+    });
+    let choice = disjunction
+        || line.has(&[
+            " versus ",
+            " vs ",
+            "compare ",
+            "options are ",
+            "these options",
+            "either ",
+            "which one",
+            "vergelijk ",
+            "vergelyk ",
+        ]);
     if line.prices.len() >= 2 && choice && !line.has(&["instead of "]) {
-        if let Some(options) = alternatives(line, id, labels) {
-            return options.compare(&ledger::read(scope).await?, id, lang, false).map(Some);
+        let common = line.prices.len() >= 3
+            && line.prices.last().is_some_and(|p| {
+                !p.after.contains("either of us")
+                    && [
+                        "for either",
+                        "with either",
+                        "for both options",
+                        "on either",
+                        "whichever",
+                        "for all options",
+                    ]
+                    .iter()
+                    .any(|s| p.after.contains(s))
+            });
+        let extra = line
+            .prices
+            .iter()
+            .skip(1)
+            .take(line.prices.len() - 1 - usize::from(common))
+            .any(|p| {
+                p.before.split_whitespace().any(|w| matches!(w, "plus" | "+" | "extra"))
+                    || disjunction && p.before.ends_with(" and")
+            });
+        if extra {
+            return Ok(Some(plain(lang.pick(
+                "Which options include the extra cost?",
+                "Bij welke opties hoort het extra bedrag?",
+                "Watter opsies sluit die ekstra koste in?",
+            ))));
         }
-        return Ok(unit_price(line).then(|| unknown(lang)));
+        if let Some(mut options) = alternatives(line, id, labels) {
+            if common && options.split_extra().is_none() {
+                return Ok(Some(unknown(lang)));
+            }
+            let ledger = ledger::read(scope).await?;
+            if options.asks_rank(line) {
+                return options.rank(line, &ledger, id, lang).map(Some);
+            }
+            if common {
+                return options.show_choices(&ledger, id, lang).map(Some);
+            }
+            return options.compare(&ledger, id, lang, false).map(Some);
+        }
+        return Ok(Some(unknown(lang)));
     }
     let inside = line.clear
         && !line.has(&["not included", "not already", "is it included"])
@@ -1256,7 +1323,29 @@ pub(super) async fn preview(
         let reply = basket.item_limit(&l, line, if named_limit { &[] } else { labels }, lang);
         return reply.remember(basket.context(id, &l, lang)).map(Some);
     }
-    let present = Basket::from_discussion(d);
+    // “And can we cover …?” may refer to a new outing in this batch.
+    let new_outing = !continuing
+        && (matches!(request, Help::Outing(q) if !q.same_time && q.start.is_some())
+            || slots::paired_window(lines).is_some());
+    let present = Basket::from_discussion(d).filter(|_| !new_outing);
+    if lines.len() == 1
+        && let Some(b) = &present
+    {
+        if b.has_comparison() && line.prices.is_empty() && b.asks_rank(line) {
+            let l = ledger::read(scope).await?;
+            if d.revision != l.revision {
+                return Ok(Some(plain(EXPIRED)));
+            }
+            return b.clone().rank(line, &l, id, lang).map(Some);
+        }
+        if let Some(options) = b.another_option(line, id) {
+            let l = ledger::read(scope).await?;
+            if d.revision != l.revision {
+                return Ok(Some(plain(EXPIRED)));
+            }
+            return options.compare(&l, id, lang, false).map(Some);
+        }
+    }
     let version = present.as_ref().and_then(|b| b.version_request(line, request));
     let request = version.as_ref().unwrap_or(request);
     if present.as_ref().is_some_and(Basket::has_comparison)
@@ -1301,7 +1390,20 @@ pub(super) async fn preview(
     if matches!(request, Help::Revise { .. } | Help::PickItem { .. }) && !walk_instead && !choosing {
         return edits::preview(scope, id, lines, d, request).await.map(Some);
     }
-    let add = adding(line)
+    let returned = d.referenced(line).is_some()
+        && line.prices.len() == 1
+        && (adding(line)
+            || line.has(&["with a ", "with an ", "met een ", "met 'n "])
+            || line.has(&[
+                "if we include ",
+                "let's include ",
+                "could we include ",
+                "can we include ",
+            ]) && named_extra(line)
+                && !negated(line)
+                && !correction(line));
+    let add = returned
+        || adding(line)
         || matches!(action, Some(CostAction::Add | CostAction::Combine))
             && line.prices.len() == 1
             && !correction(line)
@@ -1474,6 +1576,30 @@ pub(super) async fn preview(
         return Ok(None);
     }
     let inputs = if batched { lines } else { std::slice::from_ref(line) };
+    // An intervening, explicitly separate quote in a burst is not an extra charge.
+    let mut scoped = Vec::new();
+    let inputs = if let Some(split) = inputs.iter().rposition(limits::new_topic).filter(|i| *i > 0) {
+        let (earlier, later) = inputs.split_at(split);
+        let mentioned = |group: &[Line]| {
+            group
+                .iter()
+                .flat_map(|part| &part.prices)
+                .filter_map(|p| item_name(p, None))
+                .any(|name| line.text.split(|c: char| !c.is_alphabetic()).any(|w| w == name))
+        };
+        if later.len() > 1 && mentioned(earlier) {
+            if mentioned(&later[..later.len() - 1]) || earlier.iter().any(limits::new_topic) {
+                return Ok(Some(unknown(lang)));
+            }
+            scoped.extend(earlier.iter());
+            scoped.push(line);
+        } else {
+            scoped.extend(later.iter());
+        }
+        scoped
+    } else {
+        inputs.iter().collect()
+    };
     let mut list = present.unwrap_or_default();
     if list.each && !add {
         return Ok(None);
@@ -1481,7 +1607,10 @@ pub(super) async fn preview(
     if list.alternatives || list.pending.is_some() {
         return Ok(Some(unknown(lang)));
     }
-    if (multi || batched) && !add && !(batched && inputs.iter().find(|l| !l.prices.is_empty()).is_some_and(adding)) {
+    if (multi || batched)
+        && !add
+        && !(batched && inputs.iter().find(|l| !l.prices.is_empty()).is_some_and(|l| adding(l)))
+    {
         list = Basket::default();
     }
     let mut pos = 0;
@@ -1499,7 +1628,7 @@ pub(super) async fn preview(
         {
             return Ok(Some(unknown(lang)));
         }
-        let target = list.named(current);
+        let target = if last && returned { None } else { list.named(current) };
         if removing(current) || last && remove {
             if negated(current) || walking_with_extras(current) {
                 return Ok(Some(unknown(lang)));
