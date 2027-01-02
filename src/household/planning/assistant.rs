@@ -52,6 +52,7 @@ pub(crate) enum Aside {
     },
     Bill(String),
     Bills(Vec<String>),
+    Extra,
     Retry,
 }
 
@@ -1384,6 +1385,22 @@ async fn conversation(
         return answer.remember(d).map(Some);
     }
     let previews = d.previews.clone();
+    // A bare yes or no answers only the last direct question about an extra, never an approval.
+    if addressed
+        && !question
+        && lines.len() == 1
+        && line.clear
+        && matches!(aside, Some(Aside::Extra))
+        && let Some(add) = match line.text.as_str() {
+            "yes" | "yep" | "ja" => Some(true),
+            "no" | "nope" | "nee" => Some(false),
+            _ => None,
+        }
+    {
+        let mut answer = costs::confirm_extra(&scope, id, &d, add).await?;
+        answer.carry(previews, id, vec![])?;
+        return Ok(Some(answer));
+    }
     if !line.prices.is_empty() && limits::new_topic(line) {
         d.reset();
         aside = None;

@@ -314,27 +314,20 @@ pub(super) fn needs_plan(line: &Line, hints: &[PriceFact], i: usize) -> bool {
 
 impl Plan {
     fn resolve_extras(&mut self, line: &Line) {
-        if self.inclusion && line.prices.is_empty() {
-            if line.has(&[
-                "already included",
-                "it's included",
-                "included in",
-                "already in",
-                "is included",
-                "inbegrepen",
-                "ingesluit",
-            ]) && !line.has(&["not included"])
-            {
-                self.terms.retain(|term| term.role != Conditional);
-                self.inclusion = false;
-            } else if line.has(&["extra", "on top", "not included", "comes on top", "apart", "ekstra"]) {
+        if self.inclusion
+            && line.prices.is_empty()
+            && let Some(add) = costs::confirmed_extra(line)
+        {
+            if add {
                 for term in &mut self.terms {
                     if term.role == Conditional {
                         term.role = Cost;
                     }
                 }
-                self.inclusion = false;
+            } else {
+                self.terms.retain(|term| term.role != Conditional);
             }
+            self.inclusion = false;
         }
         if line.prices.is_empty()
             && line.has(&[

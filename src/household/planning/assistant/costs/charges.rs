@@ -425,17 +425,22 @@ pub(in super::super) async fn preview(
     if correcting
         && lines.len() == 1
         && line.partial == Some(Partial::UnclearPlus)
-        && let Some(proposal) = corrected(lines, id)
+        && let Some(mut proposal) = corrected(lines, id)
         && let [base, extra] = proposal.items.as_slice()
         && let Some(sum) = proposal.total()
     {
         let (base, extra, sum) = (lang.amount(base.amount), lang.amount(extra.amount), lang.amount(sum));
-        return Ok(Some(plain(say!(
+        let mut reply = plain(say!(
             lang,
             "I heard the correction to {base}. Is the {extra} extra? That would make {sum} in all.",
             "Ik hoorde de correctie naar {base}. Komt die {extra} erbij? Dan is het samen {sum}.",
             "Ek het die regstelling na {base} gehoor. Kom die {extra} by? Dan is dit saam {sum}."
-        ))));
+        ));
+        proposal.pending = proposal.items.pop();
+        reply.aside = Some(Aside::Extra);
+        return reply
+            .remember(proposal.context(id, &ledger::read(scope).await?, lang))
+            .map(Some);
     }
     if !line.clear || line.uncertain || prices.iter().any(|p| !price(p.cents)) {
         return Ok(Some(unknown(lang)));

@@ -676,6 +676,37 @@ async fn a_door_to_door_window_keeps_each_leg_when_the_drive_changes() -> Result
 }
 
 #[laravel::test]
+async fn asking_about_an_extra_does_not_confirm_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = setup(&dir).await;
+    app.scope(async || -> Result<()> {
+        let f = start(&app)?;
+        let _http = client::fake().prevent_stray_requests();
+        for (answer, expected) in [
+            ("Parking is extra.", &["€103", "€3", "!fits."][..]),
+            ("Parking is already included.", &["€79", "€61", "!€103"]),
+        ] {
+            decision(
+                &app,
+                &[
+                    (
+                        "Dinner is €79 and the receipt mentions €24 for parking. I cannot tell whether that is included.",
+                        f.clone(),
+                        &["€79", "€103", "?"],
+                    ),
+                    ("I’m not sure if parking is extra.", f.clone(), &["€79", "€103", "?"]),
+                    ("Is it extra or included?", f.clone(), &["€79", "€103", "?"]),
+                    (answer, f.clone(), expected),
+                ],
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn a_voice_quote_only_needs_the_unheard_part_confirmed() -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let dir = tempfile::tempdir()?;
@@ -706,7 +737,13 @@ async fn a_voice_quote_only_needs_the_unheard_part_confirmed() -> Result<()> {
         };
         let _model = ConversationAgent::fake()
             .reply(reading(json!({"costs":{"action":"combine","items":["dinner","park"]}})))
-            .reply(reading(json!({"costs":{"action":"combine","items":["de kast","de bezorging"]}})))
+            .reply(reading(json!({"costs":{"action":"add","items":["parking"]}})))
+            .reply(reading(json!({"revise":{"decision":"edit","version":null,"changes":[{"op":"add","targets":[],"price":1,"reference":"parking"}]}})))
+            .reply(reading(json!({"costs":{"action":"included","items":["parking"]}})))
+            .reply(Participation {
+                language: Some(app::household::intake::conversation::Language::Dutch),
+                ..reading(json!({"costs":{"action":"combine","items":["de kast","de bezorging"]}}))
+            })
             .reply(reading(
                 json!({"revise":{"decision":"edit","version":null,"changes":[{"op":"replace","targets":[1],"price":1,"reference":"de bezorging"}]}}),
             ))
@@ -714,6 +751,8 @@ async fn a_voice_quote_only_needs_the_unheard_part_confirmed() -> Result<()> {
             .prevent_stray_prompts();
         let note = json!({"voice":STANDARD.encode([0_u8;3200])});
         let guest = open(&app).await;
+        let before = app.get("/plan/household").with_session(guest.clone()).await;
+        before.assert_ok();
         let reply = send(&app, &guest, note.clone()).await;
         let text = reply["text"].as_str().unwrap();
         assert!(
@@ -725,12 +764,39 @@ async fn a_voice_quote_only_needs_the_unheard_part_confirmed() -> Result<()> {
                 && reply["buttons"].as_array().unwrap().is_empty(),
             "{reply}"
         );
+        let price = send(
+            &app,
+            &guest,
+            json!({"text":"Yes, the parking is extra. Can we afford it?", "reply_to":reply["id"]}),
+        )
+        .await;
+        let text = price["text"].as_str().unwrap();
+        assert!(text.contains("€93") && text.contains("€47") && !text.contains("€119"), "{price}");
+        for (answer, total, left) in [
+            ("Yes", "€93", "€47"),
+            ("No", "€79", "€61"),
+            ("Yes, the €14 parking is extra.", "€93", "€47"),
+            ("No, the €14 parking is already included.", "€79", "€61"),
+        ] {
+            let check = send(&app, &guest, json!({"text":answer, "reply_to":reply["id"]})).await;
+            let text = check["text"].as_str().unwrap();
+            assert!(text.contains(total) && text.contains(left) && !text.contains("€119"), "{check}");
+        }
+        let after = app.get("/plan/household").with_session(guest.clone()).await;
+        after.assert_ok();
+        for key in ["available","ledger","options","reviews","expenses","history"] { assert_eq!(before.json()[key],after.json()[key],"{key} changed"); }
         let other = open(&app).await;
         for (msg, want, skip) in [(note.clone(), "€15", "€104"), (note, "€8", "€15")] {
             let reply = send(&app, &other, msg).await;
             let text = reply["text"].as_str().unwrap();
             assert!(
-                text.contains("kast") && text.contains('?') && text.contains(want) && !text.contains(skip) && !text.contains("fits") && !text.contains("past."),
+                text.contains("de kast")
+                    && !text.contains("de de ")
+                    && text.contains('?')
+                    && text.contains(want)
+                    && !text.contains(skip)
+                    && !text.contains("fits")
+                    && !text.contains("past."),
                 "{reply}"
             );
         }

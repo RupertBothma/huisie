@@ -688,7 +688,7 @@ pub(in crate::household) async fn listen(
             "A calendar was shown. A specific time or window now needs outing.",
             None,
         ),
-        None | Some(Aside::Retry) => ("", None),
+        None | Some(Aside::Retry | Aside::Extra) => ("", None),
     };
     let photo_hint = if photos.is_empty() {
         ""

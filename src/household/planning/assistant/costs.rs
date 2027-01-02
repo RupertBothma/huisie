@@ -923,6 +923,93 @@ fn alternatives(line: &Line, id: i64, labels: &[String]) -> Option<Basket> {
     Some(list)
 }
 
+fn already_included(line: &Line) -> bool {
+    line.clear
+        && !line.has(&["not included", "not already", "is it included"])
+        && line.has(&[
+            "already included",
+            "that's included",
+            "it's included",
+            "already counted",
+            "already in the budget",
+            "already budgeted",
+            "already covered",
+            "al inbegrepen",
+            "reeds ingesluit",
+        ])
+}
+
+pub(super) fn confirmed_extra(line: &Line) -> Option<bool> {
+    if !line.clear
+        || line.uncertain
+        || line.unpriced_number
+        || line.has(&[
+            "maybe",
+            "not sure",
+            "don't know",
+            "cannot tell",
+            "can't tell",
+            "whether",
+            "what if",
+            "is it ",
+            "is that ",
+            "is the ",
+            "or included",
+            "or extra",
+            "might be",
+            "misschien",
+            "weet niet",
+            "dalk",
+            "weet nie",
+        ])
+    {
+        return None;
+    }
+    let excluded = line.has(&["not included", "niet inbegrepen", "nie ingesluit"]);
+    let inside = !excluded
+        && (already_included(line)
+            || line.has(&[
+                "not extra",
+                "is included",
+                "included in",
+                "zit erbij",
+                "inbegrepen",
+                "ingesluit",
+            ]));
+    let extra = excluded
+        || !negated(line)
+            && (matches!(line.text.as_str(), "extra" | "ekstra" | "apart")
+                || line.has(&[
+                    "is extra",
+                    "'s extra",
+                    "costs extra",
+                    "on top",
+                    "in addition",
+                    "komt erbij",
+                    "kom by",
+                    "is apart",
+                    "is ekstra",
+                ]));
+    (extra != inside).then_some(extra)
+}
+
+pub(super) async fn confirm_extra(scope: &Scope, id: i64, d: &Discussion, add: bool) -> Result<Answer> {
+    let Some(mut basket) = d.basket.clone() else {
+        return Ok(plain(EXPIRED));
+    };
+    let Some(item) = basket.pending.take() else {
+        return Ok(plain(EXPIRED));
+    };
+    let l = ledger::read(scope).await?;
+    if l.revision != d.revision {
+        return Ok(plain(EXPIRED));
+    }
+    if add {
+        basket.items.push(item);
+    }
+    together(&l, id, basket, d.language, false)
+}
+
 async fn options(
     scope: &Scope,
     id: i64,
@@ -1025,47 +1112,13 @@ async fn options(
         }
         return Ok(Some(unknown(lang)));
     }
-    let inside = line.clear
-        && !line.has(&["not included", "not already", "is it included"])
-        && line.has(&[
-            "already included",
-            "that's included",
-            "it's included",
-            "already counted",
-            "already in the budget",
-            "already budgeted",
-            "already covered",
-            "al inbegrepen",
-            "reeds ingesluit",
-        ]);
-    let extra = line.has(&[
-        "is extra",
-        "'s extra",
-        "on top",
-        "in addition",
-        "comes on top",
-        "komt erbij",
-        "kom by",
-    ]);
+    let inside = already_included(line);
     if action == Some(CostAction::Included)
         && !inside
         && !line.prices.is_empty()
         && !line.has(&["maybe", "not sure", "is it included"])
     {
         return Ok(Some(unknown(lang)));
-    }
-    if let Some(known) = known
-        && let Some(part) = &known.pending
-        && line.prices.is_empty()
-        && line.clear
-        && extra != inside
-    {
-        let mut b = known.clone();
-        b.pending = None;
-        if extra {
-            b.items.push(part.clone())
-        }
-        return together(&ledger::read(scope).await?, id, b, lang, false).map(Some);
     }
     if let [proposed] = line.prices.as_slice()
         && line.clear
@@ -1178,9 +1231,9 @@ pub(super) fn together(l: &ledger::Ledger, id: i64, mut basket: Basket, lang: La
         let known = basket.label(lang);
         let text = say!(
             lang,
-            "I have {known}. How much for the {name}?",
-            "Ik heb {known}. Wat kost de {name}?",
-            "Ek het {known}. Hoeveel kos die {name}?"
+            "I have {known}. How much for “{name}”?",
+            "Ik heb {known}. Hoeveel voor ‘{name}’?",
+            "Ek het {known}. Hoeveel vir “{name}”?"
         );
         return plain(text).remember(basket.context(id, l, lang));
     }
@@ -1387,6 +1440,17 @@ pub(super) async fn preview(
     let choosing = present.as_ref().is_some_and(|b| b.alternatives)
         && line.prices.is_empty()
         && !matches!(request, Help::Revise { version: Some(_), .. });
+    if lines.len() == 1
+        && let Some(part) = d.basket.as_ref().and_then(|b| b.pending.as_ref())
+        && let Some(add) = confirmed_extra(line)
+    {
+        if !line.prices.is_empty()
+            && !matches!(line.prices.as_slice(), [p] if p.cents == part.amount && !unit_price(line))
+        {
+            return Ok(Some(unknown(lang)));
+        }
+        return confirm_extra(scope, id, d, add).await.map(Some);
+    }
     if matches!(request, Help::Revise { .. } | Help::PickItem { .. }) && !walk_instead && !choosing {
         return edits::preview(scope, id, lines, d, request).await.map(Some);
     }
